@@ -6,7 +6,7 @@
 use bevy::{
     camera_controller::free_camera::FreeCamera,
     gizmos::skinned_mesh_bounds::SkinnedMeshBoundsGizmoConfigGroup, gltf::Gltf,
-    input::common_conditions::input_just_pressed, prelude::*, scene::InstanceId,
+    input::common_conditions::input_just_pressed, prelude::*, world_serialization::InstanceId,
 };
 
 use std::{f32::consts::*, fmt};
@@ -86,26 +86,26 @@ impl Plugin for SceneViewerPlugin {
 }
 
 fn toggle_bounding_boxes(mut config: ResMut<GizmoConfigStore>) {
-    config.config_mut::<AabbGizmoConfigGroup>().1.draw_all ^= true;
+    let (_, config) = config.config_mut::<AabbGizmoConfigGroup>();
+    config.draw_all.toggle();
 }
 
 fn toggle_camera_frusta(mut config: ResMut<GizmoConfigStore>) {
-    config.config_mut::<FrustumGizmoConfigGroup>().1.draw_all ^= true;
+    let (_, config) = config.config_mut::<FrustumGizmoConfigGroup>();
+    config.draw_all.toggle();
 }
 
 fn toggle_skinned_mesh_bounds(mut config: ResMut<GizmoConfigStore>) {
-    config
-        .config_mut::<SkinnedMeshBoundsGizmoConfigGroup>()
-        .1
-        .draw_all ^= true;
+    let (_, config) = config.config_mut::<SkinnedMeshBoundsGizmoConfigGroup>();
+    config.draw_all.toggle();
 }
 
 fn scene_load_check(
     asset_server: Res<AssetServer>,
-    mut scenes: ResMut<Assets<Scene>>,
+    mut scenes: ResMut<Assets<WorldAsset>>,
     gltf_assets: Res<Assets<Gltf>>,
     mut scene_handle: ResMut<SceneHandle>,
-    mut scene_spawner: ResMut<SceneSpawner>,
+    mut scene_spawner: ResMut<WorldInstanceSpawner>,
 ) {
     match scene_handle.instance_id {
         None => {
@@ -167,12 +167,12 @@ fn update_lights(
 ) {
     for (_, mut light) in &mut query {
         if key_input.just_pressed(KeyCode::KeyU) {
-            light.shadow_maps_enabled = !light.shadow_maps_enabled;
+            light.shadow_maps_enabled.toggle();
         }
     }
 
     if key_input.just_pressed(KeyCode::KeyL) {
-        *animate_directional_light = !*animate_directional_light;
+        animate_directional_light.toggle();
     }
     if *animate_directional_light {
         for (mut transform, _) in &mut query {

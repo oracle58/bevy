@@ -81,7 +81,7 @@ fn setup(
 
     // Finally, our ship that is going to rotate
     commands.spawn((
-        SceneRoot(
+        WorldAssetRoot(
             asset_server
                 .load(GltfAssetLabel::Scene(0).from_asset("models/ship/craft_speederD.gltf")),
         ),
@@ -175,7 +175,7 @@ fn handle_keypress(
     }
 
     if keyboard.just_pressed(KeyCode::KeyT) {
-        ship.in_motion ^= true;
+        ship.in_motion.toggle();
     }
 
     if keyboard.just_pressed(KeyCode::KeyH) {

@@ -60,7 +60,7 @@ fn main() {
 /// Initializes the scene.
 fn setup(mut commands: Commands, asset_server: Res<AssetServer>, app_settings: Res<AppSettings>) {
     // Spawn the glTF scene.
-    commands.spawn(SceneRoot(asset_server.load(
+    commands.spawn(WorldAssetRoot(asset_server.load(
         GltfAssetLabel::Scene(0).from_asset("models/VolumetricFogExample/VolumetricFogExample.glb"),
     )));
 
@@ -73,7 +73,7 @@ fn setup(mut commands: Commands, asset_server: Res<AssetServer>, app_settings: R
             Bloom::default(),
         ))
         .insert(Skybox {
-            image: asset_server.load("environment_maps/pisa_specular_rgb9e5_zstd.ktx2"),
+            image: Some(asset_server.load("environment_maps/pisa_specular_rgb9e5_zstd.ktx2")),
             brightness: 1000.0,
             ..default()
         })
@@ -231,12 +231,12 @@ fn adjust_app_settings(
 
     // If the user pressed P, toggle volumetric state of the point light.
     if keyboard_input.just_pressed(KeyCode::KeyP) {
-        app_settings.volumetric_pointlight = !app_settings.volumetric_pointlight;
+        app_settings.volumetric_pointlight.toggle();
         any_changes = true;
     }
     // If the user pressed L, toggle volumetric state of the spot light.
     if keyboard_input.just_pressed(KeyCode::KeyL) {
-        app_settings.volumetric_spotlight = !app_settings.volumetric_spotlight;
+        app_settings.volumetric_spotlight.toggle();
         any_changes = true;
     }
 

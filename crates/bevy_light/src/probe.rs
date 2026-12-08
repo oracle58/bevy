@@ -1,7 +1,8 @@
-use bevy_asset::{Assets, Handle, RenderAssetUsages};
+use bevy_asset::{Assets, Handle, HandleTemplate, RenderAssetUsages};
 use bevy_camera::visibility::{self, ViewVisibility, Visibility, VisibilityClass};
-use bevy_color::{Color, ColorToComponents, Srgba};
+use bevy_color::{Color, ColorToComponents, LinearRgba};
 use bevy_ecs::prelude::*;
+use bevy_ecs::template::{FromTemplate, OptionTemplate};
 use bevy_image::Image;
 use bevy_math::{Quat, UVec2, Vec3};
 use bevy_reflect::prelude::*;
@@ -100,8 +101,17 @@ impl LightProbe {
 /// A pair of cubemap textures that represent the surroundings of a specific
 /// area in space.
 ///
-/// See `bevy_pbr::environment_map` for detailed information.
-#[derive(Clone, Component, Reflect)]
+/// Raster image-based lighting expects a [split-sum] pair: a blurry
+/// `diffuse_map` for the irradiance, and a mipmapped `specular_map` for the specular.
+/// Material roughness selects which mip is sampled from the specular map.
+///
+/// Path tracers such as `bevy_solari` only sample the first mip level, so both
+/// the `diffuse_map` and `specular_map` can point at the same unfiltered cubemap.
+///
+/// See `bevy_pbr::light_probe::environment_map` for detailed information.
+///
+/// [split-sum]: https://learnopengl.com/PBR/IBL/Specular-IBL
+#[derive(Clone, Component, Reflect, FromTemplate)]
 #[reflect(Component, Default, Clone)]
 pub struct EnvironmentMapLight {
     /// The blurry image that represents diffuse radiance surrounding a region.
@@ -122,6 +132,8 @@ pub struct EnvironmentMapLight {
     /// World space rotation applied to the environment light cubemaps.
     /// This is useful for users who require a different axis, such as the Z-axis, to serve
     /// as the vertical axis.
+    ///
+    /// Note: This only has an effect if attached to a view.
     pub rotation: Quat,
 
     /// Whether the light from this environment map contributes diffuse lighting
@@ -159,8 +171,15 @@ impl EnvironmentMapLight {
         Self {
             diffuse_map: handle.clone(),
             specular_map: handle,
+            intensity: 1.0,
             ..Default::default()
         }
+    }
+
+    /// Sets the intensity of this environment map and returns it.
+    pub fn with_intensity(mut self, intensity: f32) -> Self {
+        self.intensity = intensity;
+        self
     }
 
     pub(crate) fn hemispherical_gradient_cubemap(
@@ -168,9 +187,9 @@ impl EnvironmentMapLight {
         mid_color: Color,
         bottom_color: Color,
     ) -> Image {
-        let top_color: Srgba = top_color.into();
-        let mid_color: Srgba = mid_color.into();
-        let bottom_color: Srgba = bottom_color.into();
+        let top_color: LinearRgba = top_color.into();
+        let mid_color: LinearRgba = mid_color.into();
+        let bottom_color: LinearRgba = bottom_color.into();
         Image {
             texture_view_descriptor: Some(TextureViewDescriptor {
                 dimension: Some(TextureViewDimension::Cube),
@@ -220,11 +239,16 @@ impl Default for EnvironmentMapLight {
 /// To do so, use [`EnvironmentMapLight`] alongside this component.
 ///
 /// See also <https://en.wikipedia.org/wiki/Skybox_(video_games)>.
-#[derive(Component, Clone, Reflect)]
+#[derive(Component, Clone, Reflect, FromTemplate)]
 #[reflect(Component, Default, Clone)]
 pub struct Skybox {
     /// The cubemap to use.
-    pub image: Handle<Image>,
+    ///
+    /// If this is [`None`], the skybox will not be rendered, as if it does not exist.
+    /// This allows `Skybox` to implement [`Default`].
+    #[template(OptionTemplate<HandleTemplate<Image>>)]
+    pub image: Option<Handle<Image>>,
+
     /// Scale factor applied to the skybox image.
     /// After applying this multiplier to the image samples, the resulting values should
     /// be in units of [cd/m^2](https://en.wikipedia.org/wiki/Candela_per_square_metre).
@@ -239,7 +263,7 @@ pub struct Skybox {
 impl Default for Skybox {
     fn default() -> Self {
         Skybox {
-            image: Handle::default(),
+            image: None,
             brightness: 0.0,
             rotation: Quat::IDENTITY,
         }
@@ -249,7 +273,7 @@ impl Default for Skybox {
 /// A generated environment map that is filtered at runtime.
 ///
 /// See `bevy_pbr::light_probe::generate` for detailed information.
-#[derive(Clone, Component, Reflect)]
+#[derive(Clone, Component, Reflect, FromTemplate)]
 #[reflect(Component, Default, Clone)]
 pub struct GeneratedEnvironmentMapLight {
     /// Source cubemap to be filtered on the GPU, size must be a power of two.
@@ -299,6 +323,11 @@ pub struct AtmosphereEnvironmentMapLight {
     pub affects_lightmapped_mesh_diffuse: bool,
     /// Cubemap resolution in pixels (must be a power-of-two).
     pub size: UVec2,
+    /// Whether to filter this cubemap for raster image-based lighting.
+    ///
+    /// Defaults to `true`. Set this to `false` if you only need the unfiltered cubemap.
+    /// `bevy_solari` cameras disable this automatically.
+    pub filtered: bool,
 }
 
 impl Default for AtmosphereEnvironmentMapLight {
@@ -306,23 +335,24 @@ impl Default for AtmosphereEnvironmentMapLight {
         Self {
             intensity: 1.0,
             affects_lightmapped_mesh_diffuse: true,
-            size: UVec2::new(512, 512),
+            size: UVec2::new(128, 128),
+            filtered: true,
         }
     }
 }
 
 /// The component that defines an irradiance volume.
 ///
-/// See `bevy_pbr::irradiance_volume` for detailed information.
+/// See `bevy_pbr::light_probe::irradiance_volume` for detailed information.
 ///
 /// This component requires the [`LightProbe`] component, and is typically used with
 /// [`bevy_transform::components::Transform`] to place the volume appropriately.
-#[derive(Clone, Reflect, Component, Debug)]
+#[derive(Clone, Reflect, Component, Debug, FromTemplate)]
 #[reflect(Component, Default, Debug, Clone)]
 #[require(LightProbe)]
 pub struct IrradianceVolume {
     /// The 3D texture that represents the ambient cubes, encoded in the format
-    /// described in `bevy_pbr::irradiance_volume`.
+    /// described in `bevy_pbr::light_probe::irradiance_volume`.
     pub voxels: Handle<Image>,
 
     /// Scale factor applied to the diffuse and specular light generated by this component.
@@ -395,8 +425,8 @@ impl Default for IrradianceVolume {
 /// light probe will coincide with the simulated boundaries used for parallax
 /// correction.
 ///
-/// See the `pccm` example for an example of usage of parallax-corrected
-/// cubemaps and the `light_probe_blending` example for an example of use of
+/// See the [`pccm` example](https://github.com/bevyengine/bevy/blob/latest/examples/3d/pccm.rs) for an example of usage of parallax-corrected
+/// cubemaps and the [`light_probe_blending` example](https://github.com/bevyengine/bevy/blob/latest/examples/3d/light_probe_blending.rs) for an example of use of
 /// custom parallax correction boundaries.
 #[derive(Clone, Copy, Default, Component, Reflect)]
 #[reflect(Clone, Default, Component)]

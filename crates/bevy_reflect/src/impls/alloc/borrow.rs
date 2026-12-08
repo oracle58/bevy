@@ -1,18 +1,22 @@
+#[cfg(feature = "annotations")]
+use crate::attributes::CustomAttributesBuilder;
 use crate::{
     error::ReflectCloneError,
+    info::{MaybeTyped, OpaqueInfo, TypeInfo, Typed},
     kind::{ReflectKind, ReflectMut, ReflectOwned, ReflectRef},
     list::{List, ListInfo, ListIter},
     prelude::*,
     reflect::{impl_full_reflect, ApplyError},
-    type_info::{MaybeTyped, OpaqueInfo, TypeInfo, Typed},
     type_registry::{
-        FromType, GetTypeRegistration, ReflectDeserialize, ReflectFromPtr, ReflectSerialize,
+        GetTypeRegistration, ReflectDeserialize, ReflectFromPtr, ReflectSerialize,
         TypeRegistration, TypeRegistry,
     },
     utility::{reflect_hasher, GenericTypeInfoCell, NonGenericTypeInfoCell},
 };
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
+#[cfg(feature = "annotations")]
+use bevy_annotations::SerializedAs;
 use bevy_platform::prelude::*;
 use bevy_reflect_derive::impl_type_path;
 use core::any::Any;
@@ -117,17 +121,26 @@ impl_full_reflect!(for Cow<'static, str>);
 impl Typed for Cow<'static, str> {
     fn type_info() -> &'static TypeInfo {
         static CELL: NonGenericTypeInfoCell = NonGenericTypeInfoCell::new();
-        CELL.get_or_set(|| TypeInfo::Opaque(OpaqueInfo::new::<Self>()))
+        CELL.get_or_set(|| {
+            let info = OpaqueInfo::new::<Self>();
+            #[cfg(feature = "annotations")]
+            let info = info.with_custom_attributes(
+                CustomAttributesBuilder::new()
+                    .attribute(SerializedAs::STRING)
+                    .build(),
+            );
+            TypeInfo::Opaque(info)
+        })
     }
 }
 
 impl GetTypeRegistration for Cow<'static, str> {
     fn get_type_registration() -> TypeRegistration {
         let mut registration = TypeRegistration::of::<Cow<'static, str>>();
-        registration.insert::<ReflectDeserialize>(FromType::<Cow<'static, str>>::from_type());
-        registration.insert::<ReflectFromPtr>(FromType::<Cow<'static, str>>::from_type());
-        registration.insert::<ReflectFromReflect>(FromType::<Cow<'static, str>>::from_type());
-        registration.insert::<ReflectSerialize>(FromType::<Cow<'static, str>>::from_type());
+        registration.register_type_data::<ReflectDeserialize, Self>();
+        registration.register_type_data::<ReflectFromPtr, Self>();
+        registration.register_type_data::<ReflectFromReflect, Self>();
+        registration.register_type_data::<ReflectSerialize, Self>();
         registration
     }
 }
@@ -166,6 +179,10 @@ impl<T: FromReflect + MaybeTyped + Clone + TypePath + GetTypeRegistration> List
 
     fn remove(&mut self, index: usize) -> Box<dyn PartialReflect> {
         Box::new(self.to_mut().remove(index))
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.to_mut().swap(a, b);
     }
 
     fn push(&mut self, value: Box<dyn PartialReflect>) {

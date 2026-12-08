@@ -1,11 +1,13 @@
+use core::any::Any;
 use core::fmt::Debug;
 use core::ops::{Deref, DerefMut};
 
 use crate::{primitives::Frustum, visibility::VisibilitySystems};
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_ecs::prelude::*;
-use bevy_math::{ops, primitives::ViewFrustum, vec4, AspectRatio, Mat4, Rect, Vec2, Vec3A, Vec4};
+use bevy_math::{ops, proj, vec4, AspectRatio, Mat4, Rect, Vec2, Vec3A, Vec4};
 use bevy_reflect::{std_traits::ReflectDefault, Reflect, ReflectDeserialize, ReflectSerialize};
+use bevy_shape::ViewFrustum;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use derive_more::derive::From;
 use serde::{Deserialize, Serialize};
@@ -85,12 +87,10 @@ mod sealed {
     /// trait objects, without breaking object safety rules by making it `Sized`. Additional bounds
     /// are included for downcasting, and fulfilling the trait bounds on `Projection`.
     pub trait DynCameraProjection:
-        CameraProjection + core::fmt::Debug + Send + Sync + downcast_rs::Downcast
+        CameraProjection + core::fmt::Debug + Send + Sync + core::any::Any
     {
         fn clone_box(&self) -> Box<dyn DynCameraProjection>;
     }
-
-    downcast_rs::impl_downcast!(DynCameraProjection);
 
     impl<T> DynCameraProjection for T
     where
@@ -150,7 +150,7 @@ impl CustomProjection {
     where
         P: CameraProjection + Debug + Send + Sync + Clone + 'static,
     {
-        self.dyn_projection.downcast_ref()
+        (&*self.dyn_projection as &dyn Any).downcast_ref()
     }
 
     /// Returns a mutable  reference to the [`CameraProjection`] `P`.
@@ -174,7 +174,7 @@ impl CustomProjection {
     where
         P: CameraProjection + Debug + Send + Sync + Clone + 'static,
     {
-        self.dyn_projection.downcast_mut()
+        (&mut *self.dyn_projection as &mut dyn Any).downcast_mut()
     }
 }
 
@@ -329,14 +329,13 @@ pub struct PerspectiveProjection {
     /// camera.
     ///
     /// See the `calculate_mirror_camera_transform_and_projection` function in
-    /// the `mirror` example for an exhaustive example of usage.
+    /// the [`mirror` example](https://github.com/bevyengine/bevy/blob/latest/examples/3d/mirror.rs) for an exhaustive example of usage.
     pub near_clip_plane: Vec4,
 }
 
 impl CameraProjection for PerspectiveProjection {
     fn get_clip_from_view(&self) -> Mat4 {
-        let mut matrix =
-            Mat4::perspective_infinite_reverse_rh(self.fov, self.aspect_ratio, self.near);
+        let mut matrix = proj::perspective_infinite_reverse(self.fov, self.aspect_ratio, self.near);
         self.adjust_perspective_matrix_for_clip_plane(&mut matrix);
         matrix
     }
@@ -635,7 +634,7 @@ pub struct OrthographicProjection {
 
 impl CameraProjection for OrthographicProjection {
     fn get_clip_from_view(&self) -> Mat4 {
-        Mat4::orthographic_rh(
+        proj::orthographic(
             self.area.min.x,
             self.area.max.x,
             self.area.min.y,
@@ -678,7 +677,7 @@ impl CameraProjection for OrthographicProjection {
         let top_prime = top - scale_h * offset_y;
         let bottom_prime = top_prime - scale_h * sub_height;
 
-        Mat4::orthographic_rh(
+        proj::orthographic(
             left_prime,
             right_prime,
             bottom_prime,

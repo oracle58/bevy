@@ -2,7 +2,7 @@
 //!
 //! Also illustrates how to read morph target names in `name_morphs`.
 
-use bevy::{prelude::*, scene::SceneInstanceReady};
+use bevy::{prelude::*, world_serialization::WorldInstanceReady};
 use std::f32::consts::PI;
 
 const GLTF_PATH: &str = "models/animated/MorphStressTest.gltf";
@@ -21,16 +21,16 @@ fn main() {
 
 #[derive(Component)]
 struct AnimationToPlay {
-    graph_handle: Handle<AnimationGraph>,
-    index: AnimationNodeIndex,
+    graph_handle: Handle<BlendGraph>,
+    index: BlendNodeIndex,
 }
 
 fn setup(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
+    mut graphs: ResMut<Assets<BlendGraph>>,
 ) {
-    let (graph, index) = AnimationGraph::from_clip(
+    let (graph, index) = BlendGraph::from_clip(
         asset_server.load(GltfAssetLabel::Animation(2).from_asset(GLTF_PATH)),
     );
 
@@ -40,7 +40,7 @@ fn setup(
                 graph_handle: graphs.add(graph),
                 index,
             },
-            SceneRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(GLTF_PATH))),
+            WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(GLTF_PATH))),
         ))
         .observe(play_animation_when_ready);
 
@@ -56,7 +56,7 @@ fn setup(
 }
 
 fn play_animation_when_ready(
-    scene_ready: On<SceneInstanceReady>,
+    scene_ready: On<WorldInstanceReady>,
     mut commands: Commands,
     children: Query<&Children>,
     animations_to_play: Query<&AnimationToPlay>,
@@ -69,7 +69,7 @@ fn play_animation_when_ready(
 
                 commands
                     .entity(child)
-                    .insert(AnimationGraphHandle(animation_to_play.graph_handle.clone()));
+                    .insert(BlendGraphHandle(animation_to_play.graph_handle.clone()));
             }
         }
     }

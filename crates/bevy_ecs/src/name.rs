@@ -37,7 +37,7 @@ use bevy_reflect::{ReflectDeserialize, ReflectSerialize};
 /// [`Name`] should not be treated as a globally unique identifier for entities,
 /// as multiple entities can have the same name.  [`Entity`] should be
 /// used instead as the default unique identifier.
-#[derive(Component, Clone)]
+#[derive(Component, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "bevy_reflect",
     derive(Reflect),
@@ -56,9 +56,17 @@ impl Default for Name {
 }
 
 /// A wrapper over Hashed. This exists to make Name("value".into()) possible, which plays nicely with contexts like the `bsn!` macro.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "bevy_reflect", derive(Reflect))]
 pub struct HashedStr(Hashed<Cow<'static, str>>);
+
+impl Deref for HashedStr {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl From<&'static str> for HashedStr {
     fn from(value: &'static str) -> Self {
@@ -110,6 +118,11 @@ impl Name {
     #[inline(always)]
     pub fn as_str(&self) -> &str {
         &self.0 .0
+    }
+    /// Get the precomputed hash of this names string, useful for raw entry operations on [`PreHashMap`](bevy_utils::PreHashMap)
+    #[inline(always)]
+    pub fn pre_hash(&self) -> u64 {
+        self.0 .0.hash()
     }
 }
 
@@ -168,10 +181,10 @@ impl<'w, 's> core::fmt::Display for NameOrEntityItem<'w, 's> {
 
 // Conversions from strings
 
-impl From<&str> for Name {
+impl From<&'static str> for Name {
     #[inline(always)]
-    fn from(name: &str) -> Self {
-        Name::new(name.to_owned())
+    fn from(name: &'static str) -> Self {
+        Name::new(name)
     }
 }
 
@@ -210,19 +223,6 @@ impl Hash for Name {
         Hash::hash(&self.0 .0, state);
     }
 }
-
-impl PartialEq for Name {
-    fn eq(&self, other: &Self) -> bool {
-        if self.0 .0.hash() != other.0 .0.hash() {
-            // Makes the common case of two strings not been equal very fast
-            return false;
-        }
-
-        self.0 .0.eq(&other.0 .0)
-    }
-}
-
-impl Eq for Name {}
 
 impl PartialOrd for Name {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
@@ -283,6 +283,7 @@ mod tests {
     use super::*;
     use crate::world::World;
     use alloc::string::ToString;
+    use bevy_platform::hash::fixed_hash_one;
 
     #[test]
     fn test_display_of_debug_name() {
@@ -297,6 +298,11 @@ mod tests {
         let d2 = query.get(&world, e2).unwrap();
         // NameOrEntity Display for entities with a Name should be the Name
         assert_eq!(d2.to_string(), "MyName");
+    }
+    #[test]
+    fn test_name_hash_is_fixed() {
+        let str = "foobar";
+        assert_eq!(Name::from(str).pre_hash(), fixed_hash_one(str));
     }
 }
 

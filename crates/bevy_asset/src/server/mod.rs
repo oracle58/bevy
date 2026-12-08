@@ -17,7 +17,7 @@ use crate::{
     Asset, AssetEvent, AssetHandleProvider, AssetId, AssetIndex, AssetLoadFailedEvent,
     AssetMetaCheck, Assets, DeserializeMetaError, ErasedAssetIndex, ErasedLoadedAsset, Handle,
     LoadedUntypedAsset, UnapprovedPathMode, UntypedAssetId, UntypedAssetLoadFailedEvent,
-    UntypedHandle,
+    UntypedHandle, VisitAssetDependencies,
 };
 use alloc::{borrow::ToOwned, boxed::Box, vec, vec::Vec};
 use alloc::{
@@ -33,15 +33,19 @@ use bevy_platform::{
     sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use bevy_tasks::IoTaskPool;
-use core::{any::TypeId, future::Future, panic::AssertUnwindSafe, task::Poll};
+use core::{
+    any::{type_name, TypeId},
+    future::Future,
+    panic::AssertUnwindSafe,
+    task::Poll,
+};
 use crossbeam_channel::{Receiver, Sender};
-use either::Either;
 use futures_lite::{FutureExt, StreamExt};
 use info::*;
 use loaders::*;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Loads and tracks the state of [`Asset`] values from a configured [`AssetReader`](crate::io::AssetReader).
 /// This can be used to kick off new asset loads and retrieve their current load states.
@@ -268,8 +272,18 @@ impl AssetServer {
         loader.get().await.map_err(|_| error())
     }
 
-    /// Retrieves the default [`AssetLoader`] for the given path, if one can be found.
+    /// This method has been renamed to [`AssetServer::get_asset_loader_with_path`]
+    /// for consistency with the other `get_asset_loader_with_*` methods. Use that instead.
+    #[deprecated(since = "0.21.0", note = "Use `get_asset_loader_with_path` instead.")]
     pub async fn get_path_asset_loader<'a>(
+        &self,
+        path: impl Into<AssetPath<'a>>,
+    ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForExtensionError> {
+        self.get_asset_loader_with_path(path).await
+    }
+
+    /// Retrieves the default [`AssetLoader`] for the given path, if one can be found.
+    pub async fn get_asset_loader_with_path<'a>(
         &self,
         path: impl Into<AssetPath<'a>>,
     ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForExtensionError> {
@@ -292,25 +306,6 @@ impl AssetServer {
 
         let loader = self.read_loaders().get_by_path(&path).ok_or_else(error)?;
         loader.get().await.map_err(|_| error())
-    }
-
-    /// Retrieves the default [`AssetLoader`] for the given [`Asset`] [`TypeId`], if one can be found.
-    pub async fn get_asset_loader_with_asset_type_id(
-        &self,
-        type_id: TypeId,
-    ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForTypeIdError> {
-        let error = || MissingAssetLoaderForTypeIdError { type_id };
-
-        let loader = self.read_loaders().get_by_type(type_id).ok_or_else(error)?;
-        loader.get().await.map_err(|_| error())
-    }
-
-    /// Retrieves the default [`AssetLoader`] for the given [`Asset`] type, if one can be found.
-    pub async fn get_asset_loader_with_asset_type<A: Asset>(
-        &self,
-    ) -> Result<Arc<dyn ErasedAssetLoader>, MissingAssetLoaderForTypeIdError> {
-        self.get_asset_loader_with_asset_type_id(TypeId::of::<A>())
-            .await
     }
 
     /// Begins loading an [`Asset`] of type `A` stored at `path`. This will not block on the asset load. Instead,
@@ -358,194 +353,38 @@ impl AssetServer {
     /// The asset load will fail and an error will be printed to the logs if the asset stored at `path` is not of type `A`.
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
     pub fn load<'a, A: Asset>(&self, path: impl Into<AssetPath<'a>>) -> Handle<A> {
-        self.load_with_meta_transform(path, None, (), false)
+        self.load_builder().load(path.into())
     }
 
-    /// Same as [`load`](AssetServer::load), but you can load assets from unapproved paths
-    /// if [`AssetPlugin::unapproved_path_mode`](super::AssetPlugin::unapproved_path_mode)
-    /// is [`Deny`](UnapprovedPathMode::Deny).
-    ///
-    /// See [`UnapprovedPathMode`] and [`AssetPath::is_unapproved`]
-    pub fn load_override<'a, A: Asset>(&self, path: impl Into<AssetPath<'a>>) -> Handle<A> {
-        self.load_with_meta_transform(path, None, (), true)
+    /// Returns a [`LoadBuilder`] that can be used to start more complex loads. See [`LoadBuilder`]
+    /// for details.
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn load_builder(&self) -> LoadBuilder<'_> {
+        LoadBuilder::new(self)
     }
 
-    /// Same as [`load`](Self::load), but the type of the asset to load is specified by the runtime
-    /// `type_id`.
-    pub fn load_erased<'a>(
+    pub(crate) fn load_with_meta_transform<'a, G: Send + Sync + 'static>(
         &self,
+        path: impl Into<AssetPath<'a>>,
         type_id: TypeId,
-        path: impl Into<AssetPath<'a>>,
-    ) -> UntypedHandle {
-        self.load_erased_with_meta_transform(path, type_id, None, ())
-    }
-
-    /// Begins loading an [`Asset`] of type `A` stored at `path` while holding a guard item.
-    /// The guard item is dropped when either the asset is loaded or loading has failed.
-    ///
-    /// This function returns a "strong" [`Handle`]. When the [`Asset`] is loaded (and enters [`LoadState::Loaded`]), it will be added to the
-    /// associated [`Assets`] resource.
-    ///
-    /// The guard item should notify the caller in its [`Drop`] implementation. See example `multi_asset_sync`.
-    /// Synchronously this can be a [`Arc<AtomicU32>`] that decrements its counter, asynchronously this can be a `Barrier`.
-    /// This function only guarantees the asset referenced by the [`Handle`] is loaded. If your asset is separated into
-    /// multiple files, sub-assets referenced by the main asset might still be loading, depend on the implementation of the [`AssetLoader`].
-    ///
-    /// Additionally, you can check the asset's load state by reading [`AssetEvent`] events, calling [`AssetServer::load_state`], or checking
-    /// the [`Assets`] storage to see if the [`Asset`] exists yet.
-    ///
-    /// The asset load will fail and an error will be printed to the logs if the asset stored at `path` is not of type `A`.
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub fn load_acquire<'a, A: Asset, G: Send + Sync + 'static>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        guard: G,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(path, None, guard, false)
-    }
-
-    /// Same as [`load`](AssetServer::load_acquire), but you can load assets from unapproved paths
-    /// if [`AssetPlugin::unapproved_path_mode`](super::AssetPlugin::unapproved_path_mode)
-    /// is [`Deny`](UnapprovedPathMode::Deny).
-    ///
-    /// See [`UnapprovedPathMode`] and [`AssetPath::is_unapproved`]
-    pub fn load_acquire_override<'a, A: Asset, G: Send + Sync + 'static>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        guard: G,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(path, None, guard, true)
-    }
-
-    /// Begins loading an [`Asset`] of type `A` stored at `path`. The given `settings` function will override the asset's
-    /// [`AssetLoader`] settings. The type `S` _must_ match the configured [`AssetLoader::Settings`] or `settings` changes
-    /// will be ignored and an error will be printed to the log.
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub fn load_with_settings<'a, A: Asset, S: Settings>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        settings: impl Fn(&mut S) + Send + Sync + 'static,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(
-            path,
-            Some(loader_settings_meta_transform(settings)),
-            (),
-            false,
-        )
-    }
-
-    /// Same as [`load`](AssetServer::load_with_settings), but you can load assets from unapproved paths
-    /// if [`AssetPlugin::unapproved_path_mode`](super::AssetPlugin::unapproved_path_mode)
-    /// is [`Deny`](UnapprovedPathMode::Deny).
-    ///
-    /// See [`UnapprovedPathMode`] and [`AssetPath::is_unapproved`]
-    pub fn load_with_settings_override<'a, A: Asset, S: Settings>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        settings: impl Fn(&mut S) + Send + Sync + 'static,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(
-            path,
-            Some(loader_settings_meta_transform(settings)),
-            (),
-            true,
-        )
-    }
-
-    /// Begins loading an [`Asset`] of type `A` stored at `path` while holding a guard item.
-    /// The guard item is dropped when either the asset is loaded or loading has failed.
-    ///
-    /// This function only guarantees the asset referenced by the [`Handle`] is loaded. If your asset is separated into
-    /// multiple files, sub-assets referenced by the main asset might still be loading, depend on the implementation of the [`AssetLoader`].
-    ///
-    /// The given `settings` function will override the asset's
-    /// [`AssetLoader`] settings. The type `S` _must_ match the configured [`AssetLoader::Settings`] or `settings` changes
-    /// will be ignored and an error will be printed to the log.
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub fn load_acquire_with_settings<'a, A: Asset, S: Settings, G: Send + Sync + 'static>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        settings: impl Fn(&mut S) + Send + Sync + 'static,
-        guard: G,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(
-            path,
-            Some(loader_settings_meta_transform(settings)),
-            guard,
-            false,
-        )
-    }
-
-    /// Same as [`load`](AssetServer::load_acquire_with_settings), but you can load assets from unapproved paths
-    /// if [`AssetPlugin::unapproved_path_mode`](super::AssetPlugin::unapproved_path_mode)
-    /// is [`Deny`](UnapprovedPathMode::Deny).
-    ///
-    /// See [`UnapprovedPathMode`] and [`AssetPath::is_unapproved`]
-    pub fn load_acquire_with_settings_override<
-        'a,
-        A: Asset,
-        S: Settings,
-        G: Send + Sync + 'static,
-    >(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        settings: impl Fn(&mut S) + Send + Sync + 'static,
-        guard: G,
-    ) -> Handle<A> {
-        self.load_with_meta_transform(
-            path,
-            Some(loader_settings_meta_transform(settings)),
-            guard,
-            true,
-        )
-    }
-
-    pub(crate) fn load_with_meta_transform<'a, A: Asset, G: Send + Sync + 'static>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
+        type_name: Option<&str>,
         meta_transform: Option<MetaTransform>,
         guard: G,
         override_unapproved: bool,
-    ) -> Handle<A> {
-        let path = path.into().into_owned();
-
-        if path.is_unapproved() {
-            match (&self.data.unapproved_path_mode, override_unapproved) {
-                (UnapprovedPathMode::Allow, _) | (UnapprovedPathMode::Deny, true) => {}
-                (UnapprovedPathMode::Deny, false) | (UnapprovedPathMode::Forbid, _) => {
-                    error!("Asset path {path} is unapproved. See UnapprovedPathMode for details.");
-                    return Handle::default();
-                }
-            }
-        }
-
-        let mut infos = self.write_infos();
-        let (handle, should_load) = infos.get_or_create_path_handle::<A>(
-            path.clone(),
-            HandleLoadingMode::Request,
-            meta_transform,
-        );
-
-        if should_load {
-            self.spawn_load_task(handle.clone().untyped(), path, infos, guard);
-        }
-
-        handle
-    }
-
-    pub(crate) fn load_erased_with_meta_transform<'a, G: Send + Sync + 'static>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-        type_id: TypeId,
-        meta_transform: Option<MetaTransform>,
-        guard: G,
     ) -> UntypedHandle {
         let path = path.into().into_owned();
+        if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
+        {
+            // Log whatever we get, and then return a default handle.
+            error!("{err}");
+            return UntypedHandle::default_for_type(type_id);
+        }
+
         let mut infos = self.write_infos();
         let (handle, should_load) = infos.get_or_create_path_handle_erased(
             path.clone(),
             type_id,
-            None,
+            type_name,
             HandleLoadingMode::Request,
             meta_transform,
         );
@@ -566,9 +405,13 @@ impl AssetServer {
     ) {
         infos.stats.started_load_tasks += 1;
 
-        // drop the lock on `AssetInfos` before spawning a task that may block on it in single-threaded
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        drop(infos);
+        bevy_tasks::cfg::multi_threaded! {
+            if {} else {
+                // drop the lock on `AssetInfos` before spawning a task that may block on it in
+                // single-threaded
+                drop(infos);
+            }
+        }
 
         let owned_handle = handle.clone();
         let server = self.clone();
@@ -582,40 +425,34 @@ impl AssetServer {
             drop(guard);
         });
 
-        #[cfg(not(any(target_arch = "wasm32", not(feature = "multi_threaded"))))]
-        {
-            let mut infos = infos;
-            infos
-                .pending_tasks
-                .insert((&handle).try_into().unwrap(), task);
-        }
-
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        task.detach();
+        let mut infos = bevy_tasks::cfg::multi_threaded! {
+            if {
+                infos
+            } else {
+                // Pick the lock back up after the task got to run.
+                self.write_infos()
+            }
+        };
+        infos
+            .pending_tasks
+            .insert((&handle).try_into().unwrap(), task);
     }
 
-    /// Asynchronously load an asset that you do not know the type of statically. If you _do_ know the type of the asset,
-    /// you should use [`AssetServer::load`]. If you don't know the type of the asset, but you can't use an async method,
-    /// consider using [`AssetServer::load_untyped`].
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub async fn load_untyped_async<'a>(
-        &self,
-        path: impl Into<AssetPath<'a>>,
-    ) -> Result<UntypedHandle, AssetLoadError> {
-        self.write_infos().stats.started_load_tasks += 1;
-
-        let path: AssetPath = path.into();
-        self.load_internal(None, path, false, None)
-            .await
-            .map(|h| h.expect("handle must be returned, since we didn't pass in an input handle"))
-    }
-
-    pub(crate) fn load_unknown_type_with_meta_transform<'a>(
+    pub(crate) fn load_unknown_type_with_meta_transform<'a, G: Send + Sync + 'static>(
         &self,
         path: impl Into<AssetPath<'a>>,
         meta_transform: Option<MetaTransform>,
+        guard: G,
+        override_unapproved: bool,
     ) -> Handle<LoadedUntypedAsset> {
         let path = path.into().into_owned();
+        if let Err(err) = validate_path(&path, override_unapproved, self.data.unapproved_path_mode)
+        {
+            // Log whatever we get, and then return a default handle.
+            error!("{err}");
+            return Handle::default();
+        }
+
         let untyped_source = AssetSourceId::Name(match path.source() {
             AssetSourceId::Default => CowArc::Static(UNTYPED_SOURCE_SUFFIX),
             AssetSourceId::Name(source) => {
@@ -636,9 +473,13 @@ impl AssetServer {
 
         infos.stats.started_load_tasks += 1;
 
-        // drop the lock on `AssetInfos` before spawning a task that may block on it in single-threaded
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        drop(infos);
+        bevy_tasks::cfg::multi_threaded! {
+            if {} else {
+                // drop the lock on `AssetInfos` before spawning a task that may block on it in
+                // single-threaded
+                drop(infos);
+            }
+        }
 
         let server = self.clone();
         let task = IoTaskPool::get().spawn(async move {
@@ -663,43 +504,20 @@ impl AssetServer {
                     });
                 }
             };
+            drop(guard);
         });
 
-        #[cfg(not(any(target_arch = "wasm32", not(feature = "multi_threaded"))))]
+        let mut infos = bevy_tasks::cfg::multi_threaded! {
+            if {
+                infos
+            } else {
+                // Pick the lock back up after the task got to run.
+                self.write_infos()
+            }
+        };
         infos.pending_tasks.insert(index, task);
 
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        task.detach();
-
         handle
-    }
-
-    /// Load an asset without knowing its type. The method returns a handle to a [`LoadedUntypedAsset`].
-    ///
-    /// Once the [`LoadedUntypedAsset`] is loaded, an untyped handle for the requested path can be
-    /// retrieved from it.
-    ///
-    /// ```
-    /// use bevy_asset::{Assets, Handle, LoadedUntypedAsset};
-    /// use bevy_ecs::system::Res;
-    /// use bevy_ecs::resource::Resource;
-    ///
-    /// #[derive(Resource)]
-    /// struct LoadingUntypedHandle(Handle<LoadedUntypedAsset>);
-    ///
-    /// fn resolve_loaded_untyped_handle(loading_handle: Res<LoadingUntypedHandle>, loaded_untyped_assets: Res<Assets<LoadedUntypedAsset>>) {
-    ///     if let Some(loaded_untyped_asset) = loaded_untyped_assets.get(&loading_handle.0) {
-    ///         let handle = loaded_untyped_asset.handle.clone();
-    ///         // continue working with `handle` which points to the asset at the originally requested path
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// This indirection enables a non blocking load of an untyped asset, since I/O is
-    /// required to figure out the asset type before a handle can be created.
-    #[must_use = "not using the returned strong handle may result in the unexpected release of the assets"]
-    pub fn load_untyped<'a>(&self, path: impl Into<AssetPath<'a>>) -> Handle<LoadedUntypedAsset> {
-        self.load_unknown_type_with_meta_transform(path, None)
     }
 
     /// Performs an async asset load.
@@ -717,12 +535,10 @@ impl AssetServer {
         force: bool,
         meta_transform: Option<MetaTransform>,
     ) -> Result<Option<UntypedHandle>, AssetLoadError> {
-        let input_handle_type_id = input_handle.as_ref().map(UntypedHandle::type_id);
-
         let path = path.into_owned();
         let path_clone = path.clone();
         let (mut meta, loader, mut reader) = self
-            .get_meta_loader_and_reader(&path_clone, input_handle_type_id)
+            .get_meta_loader_and_reader(&path_clone)
             .await
             .inspect_err(|e| {
                 // if there was an input handle, a "load" operation has already started, so we must produce a "failure" event, if
@@ -736,7 +552,26 @@ impl AssetServer {
                 }
             })?;
 
-        if let Some(meta_transform) = input_handle.as_ref().and_then(|h| h.meta_transform()) {
+        // Either the caller put the meta_transform in the input_handle (so they had to pass None
+        // for the meta_transform), or they couldn't create the input_handle and had to pass in the
+        // meta_transform directly. Assert that at most one is Some. If this is wrong, we likely
+        // need to rethink the logic here.
+        assert!(input_handle.is_none() || meta_transform.is_none());
+        if let Some(input_handle) = input_handle.as_ref() {
+            let index = match input_handle.id() {
+                UntypedAssetId::Uuid { .. } => unreachable!("we never load a UUID handle"),
+                UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
+            };
+            // Lookup the meta_transform in the AssetInfos.
+            let infos = self.read_infos();
+            // Unwrap is safe because we are holding the `input_handle`, and we only pass Some for
+            // `input_handle` if we just allocated the handle or are reloading an existing asset.
+            let info = infos.get(index).unwrap();
+            if let Some(meta_transform) = info.meta_transform.as_ref() {
+                (*meta_transform)(&mut *meta);
+            }
+        }
+        if let Some(meta_transform) = meta_transform.as_ref() {
             (*meta_transform)(&mut *meta);
         }
 
@@ -765,7 +600,11 @@ impl AssetServer {
                 HandleLoadingMode::Request,
                 meta_transform,
             );
-            match unwrap_with_context(result, Either::Left(loader.asset_type_name())) {
+            match unwrap_with_context(
+                result,
+                loader.asset_type_id(),
+                Some(loader.asset_type_name()),
+            ) {
                 // We couldn't figure out the correct handle without its type ID (which can only
                 // happen if we are loading a subasset).
                 None => {
@@ -796,12 +635,13 @@ impl AssetServer {
                     asset_type_id,
                     loader.asset_type_id()
                 );
-                return Err(AssetLoadError::RequestedHandleTypeMismatch {
+                return Err(Box::new(RequestedHandleTypeMismatchError {
                     path: path.into_owned(),
                     requested: asset_type_id,
                     actual_asset_name: loader.asset_type_name(),
                     loader_name: loader.type_path(),
-                });
+                })
+                .into());
             }
         }
         // Bail out earlier if we don't need to load the asset.
@@ -856,12 +696,17 @@ impl AssetServer {
                             if let Some(asset_id) = asset_id
                                 && asset_id.type_id != labeled_asset.handle.type_id()
                             {
-                                let error = AssetLoadError::RequestedHandleTypeMismatch {
-                                    path: path.clone(),
-                                    requested: asset_id.type_id,
-                                    actual_asset_name: labeled_asset.asset.value.asset_type_name(),
-                                    loader_name: loader.type_path(),
-                                };
+                                let error: AssetLoadError =
+                                    Box::new(RequestedHandleTypeMismatchError {
+                                        path: path.clone(),
+                                        requested: asset_id.type_id,
+                                        actual_asset_name: labeled_asset
+                                            .asset
+                                            .value
+                                            .asset_type_name(),
+                                        loader_name: loader.type_path(),
+                                    })
+                                    .into();
                                 self.send_asset_event(InternalAssetEvent::Failed {
                                     index: asset_id,
                                     error: error.clone(),
@@ -980,12 +825,12 @@ impl AssetServer {
     pub(crate) fn load_asset<A: Asset>(&self, asset: impl Into<LoadedAsset<A>>) -> Handle<A> {
         let loaded_asset: LoadedAsset<A> = asset.into();
         let erased_loaded_asset: ErasedLoadedAsset = loaded_asset.into();
-        self.load_asset_untyped(None, erased_loaded_asset)
+        self.add_asset_erased_with_path(None, erased_loaded_asset)
             .typed_debug_checked()
     }
 
     #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
-    pub(crate) fn load_asset_untyped(
+    pub(crate) fn add_asset_erased_with_path(
         &self,
         path: Option<AssetPath<'static>>,
         asset: impl Into<ErasedLoadedAsset>,
@@ -1024,12 +869,15 @@ impl AssetServer {
         future: impl Future<Output = Result<A, E>> + Send + 'static,
     ) -> Handle<A> {
         let mut infos = self.write_infos();
-        let handle =
-            infos.create_loading_handle_untyped(TypeId::of::<A>(), core::any::type_name::<A>());
+        let handle = infos.create_loading_handle_untyped(TypeId::of::<A>(), type_name::<A>());
 
-        // drop the lock on `AssetInfos` before spawning a task that may block on it in single-threaded
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        drop(infos);
+        bevy_tasks::cfg::multi_threaded! {
+            if {} else {
+                // drop the lock on `AssetInfos` before spawning a task that may block on it in
+                // single-threaded
+                drop(infos);
+            }
+        }
 
         // `create_loading_handle_untyped` always returns a Strong variant, so this is safe.
         let index = (&handle).try_into().unwrap();
@@ -1063,11 +911,15 @@ impl AssetServer {
             }
         });
 
-        #[cfg(not(any(target_arch = "wasm32", not(feature = "multi_threaded"))))]
+        let mut infos = bevy_tasks::cfg::multi_threaded! {
+            if {
+                infos
+            } else {
+                // Pick the lock back up after the task got to run.
+                self.write_infos()
+            }
+        };
         infos.pending_tasks.insert(index, task);
-
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        task.detach();
 
         handle.typed_debug_checked()
     }
@@ -1083,18 +935,17 @@ impl AssetServer {
     #[must_use = "not using the returned strong handle may result in the unexpected release of the assets"]
     pub fn load_folder<'a>(&self, path: impl Into<AssetPath<'a>>) -> Handle<LoadedFolder> {
         let path = path.into().into_owned();
-        let (handle, should_load) = self
-            .write_infos()
-            .get_or_create_path_handle::<LoadedFolder>(
-                path.clone(),
-                HandleLoadingMode::Request,
-                None,
-            );
+        let (handle, should_load) = self.write_infos().get_or_create_path_handle(
+            path.clone(),
+            HandleLoadingMode::Request,
+            None,
+        );
         if !should_load {
             return handle;
         }
         // `get_or_create_path_handle` always returns a Strong variant, so this is safe.
         let index = (&handle).try_into().unwrap();
+        self.write_infos().stats.started_load_tasks += 1;
         self.load_folder_internal(index, path);
 
         handle
@@ -1124,7 +975,7 @@ impl AssetServer {
                     } else {
                         let path = child_path.to_str().expect("Path should be a valid string.");
                         let asset_path = AssetPath::parse(path).with_source(source.clone());
-                        match server.load_untyped_async(asset_path).await {
+                        match server.load_builder().load_untyped_async(asset_path).await {
                             Ok(handle) => handles.push(handle),
                             // skip assets that cannot be loaded
                             Err(
@@ -1138,8 +989,6 @@ impl AssetServer {
             }
             Ok(())
         }
-
-        self.write_infos().stats.started_load_tasks += 1;
 
         let path = path.into_owned();
         let server = self.clone();
@@ -1311,6 +1160,56 @@ impl AssetServer {
         )
     }
 
+    /// Returns true if all of `value`s dependencies (included recursive dependencies) are loaded.
+    ///
+    /// This allows querying for whether all the handles in a resource or component are loaded.
+    pub fn are_dependencies_loaded(&self, value: &impl VisitAssetDependencies) -> bool {
+        let infos = self.read_infos();
+        let mut loaded = true;
+        value.visit_dependencies(&mut |asset_id| {
+            let index = match asset_id {
+                // Ignore UUID assets - this effectively makes them considered loaded.
+                UntypedAssetId::Uuid { .. } => return,
+                UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
+            };
+            let Some(info) = infos.get(index) else {
+                // If the asset ID is no longer valid, we consider that as not loaded.
+                loaded = false;
+                return;
+            };
+
+            if !info.rec_dep_load_state.is_loaded() {
+                loaded = false;
+            }
+        });
+        loaded
+    }
+
+    /// Returns true if all of `value`s dependencies (excluding recursive dependencies) are loaded.
+    ///
+    /// This allows querying for whether all the handles in a resource or component are loaded.
+    pub fn are_direct_dependencies_loaded(&self, value: &impl VisitAssetDependencies) -> bool {
+        let infos = self.read_infos();
+        let mut loaded = true;
+        value.visit_dependencies(&mut |asset_id| {
+            let index = match asset_id {
+                // Ignore UUID assets - this effectively makes them considered loaded.
+                UntypedAssetId::Uuid { .. } => return,
+                UntypedAssetId::Index { type_id, index } => ErasedAssetIndex::new(index, type_id),
+            };
+            let Some(info) = infos.get(index) else {
+                // If the asset ID is no longer valid, we consider that as not loaded.
+                loaded = false;
+                return;
+            };
+
+            if !info.dep_load_state.is_loaded() {
+                loaded = false;
+            }
+        });
+        loaded
+    }
+
     /// Returns an active handle for the given path, if the asset at the given path has already started loading,
     /// or is still "alive".
     pub fn get_handle<'a, A: Asset>(&self, path: impl Into<AssetPath<'a>>) -> Option<Handle<A>> {
@@ -1429,19 +1328,43 @@ impl AssetServer {
         self.write_loaders().reserve::<L>(extensions);
     }
 
+    /// Adds an asset in the handle used for `asset_path`.
+    ///
+    /// This function gets the handle for the `asset_path` and inserts `asset` as the value for that
+    /// handle. This is similar to [`Self::add`], except [`Self::add`] allocates a totally new
+    /// handle not affiliated with any path. This function returns the handle for the `asset_path`,
+    /// meaning that you can get the path from [`Handle::path`] (e.g., for serializing the handle).
+    ///
+    /// The `asset` value will overwrite whatever value is currently stored for that handle.
+    ///
+    /// Warning: This function is primarily provided as an escape hatch for editors that **intend**
+    /// to save this asset to disk (so before it is saved, the asset should behave as if it were
+    /// loaded from disk). The interactions may be weird if used haphazardly.
+    pub fn add_with_path<'a, A: Asset>(
+        &self,
+        asset_path: impl Into<AssetPath<'a>>,
+        asset: A,
+    ) -> Handle<A> {
+        self.add_asset_erased_with_path(
+            Some(asset_path.into().into_owned()),
+            LoadedAsset::from(asset),
+        )
+        .typed()
+    }
+
     /// Retrieve a handle for the given path. This will create a handle (and [`AssetInfo`]) if it does not exist
     pub(crate) fn get_or_create_path_handle<'a, A: Asset>(
         &self,
         path: impl Into<AssetPath<'a>>,
         meta_transform: Option<MetaTransform>,
     ) -> Handle<A> {
-        self.write_infos()
-            .get_or_create_path_handle::<A>(
-                path.into().into_owned(),
-                HandleLoadingMode::NotLoading,
-                meta_transform,
-            )
-            .0
+        self.get_or_create_path_handle_erased(
+            path.into().into_owned(),
+            TypeId::of::<A>(),
+            Some(type_name::<A>()),
+            meta_transform,
+        )
+        .typed_unchecked()
     }
 
     /// Retrieve a handle for the given path, where the asset type ID and name
@@ -1452,13 +1375,14 @@ impl AssetServer {
         &self,
         path: impl Into<AssetPath<'a>>,
         type_id: TypeId,
+        type_name: Option<&str>,
         meta_transform: Option<MetaTransform>,
     ) -> UntypedHandle {
         self.write_infos()
             .get_or_create_path_handle_erased(
                 path.into().into_owned(),
                 type_id,
-                None,
+                type_name,
                 HandleLoadingMode::NotLoading,
                 meta_transform,
             )
@@ -1468,7 +1392,6 @@ impl AssetServer {
     pub(crate) async fn get_meta_loader_and_reader<'a>(
         &'a self,
         asset_path: &'a AssetPath<'_>,
-        asset_type_id: Option<TypeId>,
     ) -> Result<
         (
             Box<dyn AssetMetaDyn>,
@@ -1495,7 +1418,7 @@ impl AssetServer {
         let mut meta_reader;
 
         let (meta, loader) = if read_meta {
-            match asset_reader.read_meta(asset_path.path()).await {
+            match asset_reader.read_meta(asset_path.path_cow()).await {
                 Ok(new_meta_reader) => {
                     meta_reader = new_meta_reader;
                     let mut meta_bytes = vec![];
@@ -1536,17 +1459,9 @@ impl AssetServer {
                 }
                 Err(AssetReaderError::NotFound(_)) => {
                     // TODO: Handle error transformation
-                    let loader = {
-                        self.read_loaders()
-                            .find(None, asset_type_id, None, Some(asset_path))
-                    };
+                    let loader = { self.read_loaders().find(asset_path) };
 
-                    let error = || AssetLoadError::MissingAssetLoader {
-                        loader_name: None,
-                        asset_type_id,
-                        extension: None,
-                        asset_path: Some(asset_path.to_string()),
-                    };
+                    let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
 
                     let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
 
@@ -1556,24 +1471,16 @@ impl AssetServer {
                 Err(err) => return Err(err.into()),
             }
         } else {
-            let loader = {
-                self.read_loaders()
-                    .find(None, asset_type_id, None, Some(asset_path))
-            };
+            let loader = { self.read_loaders().find(asset_path) };
 
-            let error = || AssetLoadError::MissingAssetLoader {
-                loader_name: None,
-                asset_type_id,
-                extension: None,
-                asset_path: Some(asset_path.to_string()),
-            };
+            let error = || AssetLoadError::MissingAssetLoader(asset_path.to_string());
 
             let loader = loader.ok_or_else(error)?.get().await.map_err(|_| error())?;
 
             let meta = loader.default_meta();
             (meta, loader)
         };
-        let reader = asset_reader.read(asset_path.path()).await?;
+        let reader = asset_reader.read(asset_path.path_cow()).await?;
         Ok((meta, loader, reader))
     }
 
@@ -1760,7 +1667,7 @@ impl AssetServer {
         path: impl Into<AssetPath<'_>>,
     ) -> Result<(), WriteDefaultMetaError> {
         let path = path.into();
-        let loader = self.get_path_asset_loader(&path).await?;
+        let loader = self.get_asset_loader_with_path(&path).await?;
 
         let meta = loader.default_meta();
         let serialized_meta = meta.serialize();
@@ -1787,6 +1694,201 @@ impl AssetServer {
             .await?;
 
         Ok(())
+    }
+}
+
+/// A builder for initiating a more complex load than the one provided by [`AssetServer::load`].
+///
+/// For example, a load may look like:
+///
+/// ```ignore
+/// asset_server
+///     .load_builder()
+///     .with_settings(settings)
+///     .override_unapproved()
+///     .load("my.path")
+/// ```
+pub struct LoadBuilder<'a> {
+    /// The asset server on which the load is invoked.
+    asset_server: &'a AssetServer,
+    /// A function to modify the meta for an asset loader. In practice, this just mutates the loader
+    /// settings of a load.
+    meta_transform: Option<MetaTransform>,
+    /// Whether unapproved paths are allowed to be loaded.
+    override_unapproved: bool,
+    /// A "guard" that is held until the load has fully completed.
+    guard: Option<Box<dyn Send + Sync + 'static>>,
+}
+
+impl<'a> LoadBuilder<'a> {
+    /// Begins building a new load on the given `asset_server`.
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    fn new(asset_server: &'a AssetServer) -> Self {
+        Self {
+            asset_server,
+            meta_transform: None,
+            override_unapproved: false,
+            guard: None,
+        }
+    }
+
+    /// Use the given `settings` function to override the asset's [`AssetLoader`] settings.
+    ///
+    /// The type `S` must match the configured [`AssetLoader::Settings`] or `settings` changes will
+    /// be ignored and an error will be printed to the log.
+    ///
+    /// Repeatedly calling this method will "chain" the operations (matching the order of these
+    /// calls).
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn with_settings<S: Settings>(
+        mut self,
+        settings: impl Fn(&mut S) + Send + Sync + 'static,
+    ) -> Self {
+        let new_transform = loader_settings_meta_transform(settings);
+        if let Some(prev_transform) = self.meta_transform.take() {
+            self.meta_transform = Some(Box::new(move |meta| {
+                prev_transform(meta);
+                new_transform(meta);
+            }));
+        } else {
+            self.meta_transform = Some(new_transform);
+        }
+        self
+    }
+
+    /// Loads from unapproved paths are allowed, even if
+    /// [`AssetPlugin::unapproved_path_mode`](crate::AssetPlugin::unapproved_path_mode) is
+    /// [`Deny`](crate::UnapprovedPathMode::Deny).
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn override_unapproved(mut self) -> Self {
+        self.override_unapproved = true;
+        self
+    }
+
+    /// Sets the guard item that is held during the load.
+    ///
+    /// The guard item is dropped when either the asset is loaded or loading has failed. This allows
+    /// the [`Drop`] implementation of the guard item to notify the caller in some way. See the
+    /// [`multi_asset_sync` example](https://github.com/bevyengine/bevy/blob/latest/examples/asset/multi_asset_sync.rs) for usage.
+    ///
+    /// Only the last guard is kept. The previous guards are dropped before the load begins.
+    #[must_use = "the load doesn't start until LoadBuilder has been consumed"]
+    pub fn with_guard(mut self, guard: impl Send + Sync + 'static) -> Self {
+        if self.guard.is_some() {
+            warn!("Adding a second guard to a LoadBuilder drops the first guard! This is likely a mistake.");
+        }
+        // If guard is already a box, then we might end up double-boxing, which is sad. But this is
+        // almost certainly not worth caring about.
+        self.guard = Some(Box::new(guard));
+        self
+    }
+
+    /// Begins loading an [`Asset`] of type `A` stored at `path`. This will not block on the asset load. Instead,
+    /// it returns a "strong" [`Handle`]. When the [`Asset`] is loaded (and enters [`LoadState::Loaded`]), it will be added to the
+    /// associated [`Assets`] resource.
+    ///
+    /// Note that if the asset at this path is already loaded, this function will return the existing handle,
+    /// and will not waste work spawning a new load task.
+    ///
+    /// This matches the behavior of [`AssetServer::load`], but supporting all other features of the
+    /// builder. See its docs for more details.
+    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
+    pub fn load<'b, A: Asset>(self, asset_path: impl Into<AssetPath<'b>>) -> Handle<A> {
+        self.load_typed_internal(TypeId::of::<A>(), Some(type_name::<A>()), asset_path.into())
+            .typed_unchecked()
+    }
+
+    /// Same as [`load`](Self::load), but the type of the asset to load is specified by the runtime
+    /// `type_id`.
+    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
+    pub fn load_erased<'b>(
+        self,
+        type_id: TypeId,
+        asset_path: impl Into<AssetPath<'b>>,
+    ) -> UntypedHandle {
+        self.load_typed_internal(type_id, None, asset_path.into())
+    }
+
+    /// Load an asset without knowing its type. The method returns a handle to a [`LoadedUntypedAsset`].
+    ///
+    /// Once the [`LoadedUntypedAsset`] is loaded, an untyped handle for the requested path can be
+    /// retrieved from it.
+    ///
+    /// ```
+    /// use bevy_asset::{Assets, Handle, LoadedUntypedAsset};
+    /// use bevy_ecs::system::Res;
+    /// use bevy_ecs::resource::Resource;
+    ///
+    /// #[derive(Resource)]
+    /// struct LoadingUntypedHandle(Handle<LoadedUntypedAsset>);
+    ///
+    /// fn resolve_loaded_untyped_handle(loading_handle: Res<LoadingUntypedHandle>, loaded_untyped_assets: Res<Assets<LoadedUntypedAsset>>) {
+    ///     if let Some(loaded_untyped_asset) = loaded_untyped_assets.get(&loading_handle.0) {
+    ///         let handle = loaded_untyped_asset.handle.clone();
+    ///         // continue working with `handle` which points to the asset at the originally requested path
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// This indirection enables a non blocking load of an untyped asset, since I/O is
+    /// required to figure out the asset type before a handle can be created.
+    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
+    pub fn load_untyped<'b>(
+        self,
+        asset_path: impl Into<AssetPath<'b>>,
+    ) -> Handle<LoadedUntypedAsset> {
+        self.asset_server.load_unknown_type_with_meta_transform(
+            asset_path,
+            self.meta_transform,
+            self.guard,
+            self.override_unapproved,
+        )
+    }
+
+    // We intentionally don't provide a `load_async` or `load_erased_async`, since these don't
+    // provide any value over doing a regular deferred load + `AssetServer::wait_for_asset_id`.
+    // `load_untyped_async` on the other hand lets you avoid dealing with the "missing type" of the
+    // asset (i.e., dealing with `LoadedUntypedAsset`).
+
+    /// Asynchronously load an asset that you do not know the type of statically. If you _do_ know the type of the asset,
+    /// you should use [`AssetServer::load`]. If you don't know the type of the asset, but you can't use an async method,
+    /// consider using [`LoadBuilder::load_untyped`].
+    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
+    pub async fn load_untyped_async<'b>(
+        self,
+        asset_path: impl Into<AssetPath<'b>>,
+    ) -> Result<UntypedHandle, AssetLoadError> {
+        let path: AssetPath = asset_path.into();
+        validate_path(
+            &path,
+            self.override_unapproved,
+            self.asset_server.data.unapproved_path_mode,
+        )?;
+
+        self.asset_server.write_infos().stats.started_load_tasks += 1;
+
+        self.asset_server
+            .load_internal(None, path, false, self.meta_transform)
+            .await
+            .map(|h| h.expect("handle must be returned, since we didn't pass in an input handle"))
+    }
+
+    /// Begins a (deferred) load for an asset with the given `type_id` and `type_name`.
+    #[must_use = "not using the returned strong handle may result in the unexpected release of the asset"]
+    fn load_typed_internal(
+        self,
+        type_id: TypeId,
+        type_name: Option<&str>,
+        asset_path: AssetPath<'_>,
+    ) -> UntypedHandle {
+        self.asset_server.load_with_meta_transform(
+            asset_path,
+            type_id,
+            type_name,
+            self.meta_transform,
+            self.guard,
+            self.override_unapproved,
+        )
     }
 }
 
@@ -1864,45 +1966,51 @@ pub fn handle_internal_asset_events(world: &mut World) {
             }
         }
 
-        let reload_parent_folders = |path: &PathBuf, source: &AssetSourceId<'static>| {
-            for parent in path.ancestors().skip(1) {
-                let parent_asset_path =
-                    AssetPath::from(parent.to_path_buf()).with_source(source.clone());
-                for folder_handle in infos.get_path_handles(&parent_asset_path) {
-                    info!("Reloading folder {parent_asset_path} because the content has changed");
-                    // `get_path_handles` only returns Strong variants, so this is safe.
-                    let index = (&folder_handle).try_into().unwrap();
-                    server.load_folder_internal(index, parent_asset_path.clone());
+        let mut folders_to_reload = Vec::default();
+        let mut reload_parent_folders =
+            |path: &PathBuf, source: &AssetSourceId<'static>, infos: &mut AssetInfos| {
+                let mut new_loads = 0;
+                for parent in path.ancestors().skip(1) {
+                    let parent_asset_path =
+                        AssetPath::from(parent.to_path_buf()).with_source(source.clone());
+                    for folder_handle in infos.get_path_handles(&parent_asset_path) {
+                        info!(
+                            "Reloading folder {parent_asset_path} because the content has changed"
+                        );
+                        new_loads += 1;
+                        folders_to_reload.push((folder_handle, parent_asset_path.clone()));
+                    }
                 }
-            }
-        };
+                infos.stats.started_load_tasks += new_loads;
+            };
 
         let mut paths_to_reload = <HashSet<_>>::default();
-        let mut reload_path = |path: PathBuf, source: &AssetSourceId<'static>| {
-            let path = AssetPath::from(path).with_source(source);
-            queue_ancestors(&path, &infos, &mut paths_to_reload);
-            paths_to_reload.insert(path);
-        };
+        let mut reload_path =
+            |path: PathBuf, source: &AssetSourceId<'static>, infos: &AssetInfos| {
+                let path = AssetPath::from(path).with_source(source);
+                queue_ancestors(&path, infos, &mut paths_to_reload);
+                paths_to_reload.insert(path);
+            };
 
         let mut handle_event = |source: AssetSourceId<'static>, event: AssetSourceEvent| {
             match event {
                 AssetSourceEvent::AddedAsset(path) => {
-                    reload_parent_folders(&path, &source);
-                    reload_path(path, &source);
+                    reload_parent_folders(&path, &source, &mut infos);
+                    reload_path(path, &source, &infos);
                 }
                 // TODO: if the asset was processed and the processed file was changed, the first modified event
                 // should be skipped?
                 AssetSourceEvent::ModifiedAsset(path) | AssetSourceEvent::ModifiedMeta(path) => {
-                    reload_path(path, &source);
+                    reload_path(path, &source, &infos);
                 }
                 AssetSourceEvent::RenamedFolder { old, new } => {
-                    reload_parent_folders(&old, &source);
-                    reload_parent_folders(&new, &source);
+                    reload_parent_folders(&old, &source, &mut infos);
+                    reload_parent_folders(&new, &source, &mut infos);
                 }
                 AssetSourceEvent::RemovedAsset(path)
                 | AssetSourceEvent::RemovedFolder(path)
                 | AssetSourceEvent::AddedFolder(path) => {
-                    reload_parent_folders(&path, &source);
+                    reload_parent_folders(&path, &source, &mut infos);
                 }
                 _ => {}
             }
@@ -1927,16 +2035,31 @@ pub fn handle_internal_asset_events(world: &mut World) {
             }
         }
 
-        // Drop the lock on `AssetInfos` before spawning a task that may block on it in
-        // single-threaded.
-        #[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
-        drop(infos);
+        bevy_tasks::cfg::multi_threaded! {
+            if {} else {
+                // drop the lock on `AssetInfos` before spawning a task that may block on it in
+                // single-threaded
+                drop(infos);
+            }
+        }
 
+        for (handle, path) in folders_to_reload {
+            // `get_path_handles` only returns Strong variants, so this is safe.
+            let index = (&handle).try_into().unwrap();
+            server.load_folder_internal(index, path);
+        }
         for path in paths_to_reload {
             server.reload_internal(path, true);
         }
 
-        #[cfg(not(any(target_arch = "wasm32", not(feature = "multi_threaded"))))]
+        let mut infos = bevy_tasks::cfg::multi_threaded! {
+            if {
+                infos
+            } else {
+                // Pick the lock back up after the task got to run.
+                server.write_infos()
+            }
+        };
         infos
             .pending_tasks
             .retain(|_, load_task| !load_task.is_finished());
@@ -1952,6 +2075,28 @@ pub fn publish_asset_server_diagnostics(
     diagnostics.add_measurement(&AssetServer::STARTED_LOAD_COUNT, || {
         infos.stats.started_load_tasks as _
     });
+}
+
+/// Validates that the path is allowed to be loaded based on the provided flags.
+fn validate_path(
+    path: &AssetPath<'_>,
+    override_unapproved: bool,
+    unapproved_path_mode: UnapprovedPathMode,
+) -> Result<(), AssetLoadError> {
+    if path.path() == Path::new("") {
+        return Err(AssetLoadError::EmptyPath(path.clone_owned()));
+    }
+
+    if path.is_unapproved() {
+        match (unapproved_path_mode, override_unapproved) {
+            (UnapprovedPathMode::Allow, _) | (UnapprovedPathMode::Deny, true) => {}
+            (UnapprovedPathMode::Deny, false) | (UnapprovedPathMode::Forbid, _) => {
+                return Err(AssetLoadError::UnapprovedPath(path.clone_owned()));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Internal events for asset load results
@@ -2076,6 +2221,20 @@ impl RecursiveDependencyLoadState {
     }
 }
 
+/// An error that occurs when the requested handle type doesn't match the actual loaded asset type.
+#[derive(Error, Debug, Clone)]
+#[error("Requested handle of type {requested:?} for asset '{path}' does not match actual asset type '{actual_asset_name}', which used loader '{loader_name}'")]
+pub struct RequestedHandleTypeMismatchError {
+    /// The path of the asset.
+    pub path: AssetPath<'static>,
+    /// The requested type id of handle.
+    pub requested: TypeId,
+    /// The actual loaded asset type name.
+    pub actual_asset_name: &'static str,
+    /// The loader name used to load the asset.
+    pub loader_name: &'static str,
+}
+
 /// An error that occurs during an [`Asset`] load.
 #[derive(Error, Debug, Clone)]
 #[expect(
@@ -2083,20 +2242,14 @@ impl RecursiveDependencyLoadState {
     reason = "Adding docs to the variants would not add information beyond the error message and the names"
 )]
 pub enum AssetLoadError {
-    #[error("Requested handle of type {requested:?} for asset '{path}' does not match actual asset type '{actual_asset_name}', which used loader '{loader_name}'")]
-    RequestedHandleTypeMismatch {
-        path: AssetPath<'static>,
-        requested: TypeId,
-        actual_asset_name: &'static str,
-        loader_name: &'static str,
-    },
-    #[error("Could not find an asset loader matching: Loader Name: {loader_name:?}; Asset Type: {asset_type_id:?}; Extension: {extension:?}; Path: {asset_path:?};")]
-    MissingAssetLoader {
-        loader_name: Option<String>,
-        asset_type_id: Option<TypeId>,
-        extension: Option<String>,
-        asset_path: Option<String>,
-    },
+    #[error("Attempted to load an asset with an empty path \"{0}\".")]
+    EmptyPath(AssetPath<'static>),
+    #[error("Asset path \"{0}\" is unapproved. See UnapprovedPathMode for details.")]
+    UnapprovedPath(AssetPath<'static>),
+    #[error(transparent)]
+    RequestedHandleTypeMismatch(#[from] Box<RequestedHandleTypeMismatchError>),
+    #[error("Could not find an asset loader matching path: \"{0}\"")]
+    MissingAssetLoader(String),
     #[error(transparent)]
     MissingAssetLoaderForExtension(#[from] MissingAssetLoaderForExtensionError),
     #[error(transparent)]

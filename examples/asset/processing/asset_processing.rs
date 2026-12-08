@@ -57,10 +57,9 @@ impl Plugin for TextPlugin {
         embedded_asset!(app, "examples/asset/processing/", "e.txt");
         app.init_asset::<CoolText>()
             .init_asset::<Text>()
-            .register_asset_loader(CoolTextLoader)
             .register_asset_loader(TextLoader)
-            .register_asset_processor::<LoadTransformAndSave<CoolTextLoader, CoolTextTransformer, CoolTextSaver>>(
-                LoadTransformAndSave::new(CoolTextTransformer, CoolTextSaver),
+            .register_asset_processor(
+                LoadTransformAndSave::new(CoolTextLoader, CoolTextTransformer, CoolTextSaver)
             )
             .set_default_asset_processor::<LoadTransformAndSave<CoolTextLoader, CoolTextTransformer, CoolTextSaver>>("cool.ron");
     }
@@ -150,20 +149,18 @@ impl AssetLoader for CoolTextLoader {
         let mut base_text = ron.text;
         for embedded in ron.embedded_dependencies {
             let loaded = load_context
-                .loader()
-                .immediate()
-                .load::<Text>(&embedded)
+                .load_builder()
+                .load_value::<Text>(&embedded)
                 .await?;
             base_text.push_str(&loaded.get().0);
         }
         for (path, settings_override) in ron.dependencies_with_settings {
             let loaded = load_context
-                .loader()
+                .load_builder()
                 .with_settings(move |settings| {
                     *settings = settings_override.clone();
                 })
-                .immediate()
-                .load::<Text>(&path)
+                .load_value::<Text>(&path)
                 .await?;
             base_text.push_str(&loaded.get().0);
         }

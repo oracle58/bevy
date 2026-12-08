@@ -1,3 +1,8 @@
+//! Readers and writers for byte streams that represent assets.
+//!
+//! These are implemented for a variety of backends.
+//! See the submodules for details on those.
+
 #[cfg(all(feature = "file_watcher", target_arch = "wasm32"))]
 compile_error!(
     "The \"file_watcher\" feature for hot reloading does not work \
@@ -26,6 +31,7 @@ pub use futures_lite::AsyncWriteExt;
 pub use source::*;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use atomicow::CowArc;
 use bevy_tasks::{BoxedFuture, ConditionalSendFuture};
 use core::{
     mem::size_of,
@@ -195,23 +201,26 @@ pub trait AssetReader: Send + Sync + 'static {
     ///
     /// ```no_run
     /// # use std::path::Path;
-    /// # use bevy_asset::{prelude::*, io::{AssetReader, PathStream, Reader, AssetReaderError}};
+    /// # use bevy_asset::{prelude::*, CowArc, io::{AssetReader, PathStream, Reader, AssetReaderError}};
     /// # struct MyReader;
     /// impl AssetReader for MyReader {
-    ///     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+    ///     async fn read<'a>(&'a self, path: CowArc<'a, Path>) -> Result<impl Reader + 'a, AssetReaderError> {
     ///         // ...
     ///         # let val: Box<dyn Reader> = unimplemented!(); Ok(val)
     ///     }
-    ///     # async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+    ///     # async fn read_meta<'a>(&'a self, path: CowArc<'a, Path>) -> Result<impl Reader + 'a, AssetReaderError> {
     ///     #     let val: Box<dyn Reader> = unimplemented!(); Ok(val) }
     ///     # async fn read_directory<'a>(&'a self, path: &'a Path) -> Result<Box<PathStream>, AssetReaderError> { unimplemented!() }
     ///     # async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> { unimplemented!() }
     ///     # async fn read_meta_bytes<'a>(&'a self, path: &'a Path) -> Result<Vec<u8>, AssetReaderError> { unimplemented!() }
     /// }
     /// ```
-    fn read<'a>(&'a self, path: &'a Path) -> impl AssetReaderFuture<Value: Reader + 'a>;
+    fn read<'a>(&'a self, path: CowArc<'a, Path>) -> impl AssetReaderFuture<Value: Reader + 'a>;
     /// Returns a future to load the full file data at the provided path.
-    fn read_meta<'a>(&'a self, path: &'a Path) -> impl AssetReaderFuture<Value: Reader + 'a>;
+    fn read_meta<'a>(
+        &'a self,
+        path: CowArc<'a, Path>,
+    ) -> impl AssetReaderFuture<Value: Reader + 'a>;
     /// Returns an iterator of directory entry names at the provided path.
     fn read_directory<'a>(
         &'a self,
@@ -229,7 +238,7 @@ pub trait AssetReader: Send + Sync + 'static {
         path: &'a Path,
     ) -> impl ConditionalSendFuture<Output = Result<Vec<u8>, AssetReaderError>> {
         async {
-            let mut meta_reader = self.read_meta(path).await?;
+            let mut meta_reader = self.read_meta(CowArc::Borrowed(path)).await?;
             let mut meta_bytes = Vec::new();
             meta_reader.read_to_end(&mut meta_bytes).await?;
             Ok(meta_bytes)
@@ -243,12 +252,12 @@ pub trait ErasedAssetReader: Send + Sync + 'static {
     /// Returns a future to load the full file data at the provided path.
     fn read<'a>(
         &'a self,
-        path: &'a Path,
+        path: CowArc<'a, Path>,
     ) -> BoxedFuture<'a, Result<Box<dyn Reader + 'a>, AssetReaderError>>;
     /// Returns a future to load the full file data at the provided path.
     fn read_meta<'a>(
         &'a self,
-        path: &'a Path,
+        path: CowArc<'a, Path>,
     ) -> BoxedFuture<'a, Result<Box<dyn Reader + 'a>, AssetReaderError>>;
     /// Returns an iterator of directory entry names at the provided path.
     fn read_directory<'a>(
@@ -271,7 +280,7 @@ pub trait ErasedAssetReader: Send + Sync + 'static {
 impl<T: AssetReader> ErasedAssetReader for T {
     fn read<'a>(
         &'a self,
-        path: &'a Path,
+        path: CowArc<'a, Path>,
     ) -> BoxedFuture<'a, Result<Box<dyn Reader + 'a>, AssetReaderError>> {
         Box::pin(async move {
             let reader = Self::read(self, path).await?;
@@ -280,7 +289,7 @@ impl<T: AssetReader> ErasedAssetReader for T {
     }
     fn read_meta<'a>(
         &'a self,
-        path: &'a Path,
+        path: CowArc<'a, Path>,
     ) -> BoxedFuture<'a, Result<Box<dyn Reader + 'a>, AssetReaderError>> {
         Box::pin(async {
             let reader = Self::read_meta(self, path).await?;
@@ -307,8 +316,10 @@ impl<T: AssetReader> ErasedAssetReader for T {
     }
 }
 
+/// A convenience type for an [`AsyncWrite`] object plus the traits it needs to satisfy.
 pub type Writer = dyn AsyncWrite + Unpin + Send + Sync;
 
+/// A convenience type for a stream of pathnames plus the traits it needs to satisfy.
 pub type PathStream = dyn Stream<Item = PathBuf> + Unpin + Send;
 
 /// Errors that occur while loading assets.
@@ -319,7 +330,7 @@ pub enum AssetWriterError {
     Io(#[from] std::io::Error),
 }
 
-/// Preforms write operations on an asset storage. [`AssetWriter`] exposes a "virtual filesystem"
+/// Performs write operations on an asset storage. [`AssetWriter`] exposes a "virtual filesystem"
 /// API, where asset bytes and asset metadata bytes are both stored and accessible for a given
 /// `path`. This trait is not object safe, if needed use a dyn [`ErasedAssetWriter`] instead.
 ///
@@ -564,6 +575,7 @@ pub enum AssetSourceEvent {
     /// An asset at this path was removed.
     RemovedAsset(PathBuf),
     /// An asset at this path was renamed.
+    #[expect(missing_docs, reason = "the names are self documenting")]
     RenamedAsset { old: PathBuf, new: PathBuf },
     /// Asset metadata at this path was added.
     AddedMeta(PathBuf),
@@ -572,12 +584,14 @@ pub enum AssetSourceEvent {
     /// Asset metadata at this path was removed.
     RemovedMeta(PathBuf),
     /// Asset metadata at this path was renamed.
+    #[expect(missing_docs, reason = "the names are self documenting")]
     RenamedMeta { old: PathBuf, new: PathBuf },
     /// A folder at the given path was added.
     AddedFolder(PathBuf),
     /// A folder at the given path was removed.
     RemovedFolder(PathBuf),
     /// A folder at the given path was renamed.
+    #[expect(missing_docs, reason = "the names are self documenting")]
     RenamedFolder { old: PathBuf, new: PathBuf },
     /// Something of unknown type was removed. It is the job of the event handler to determine the type.
     /// This exists because notify-rs produces "untyped" rename events without destination paths for unwatched folders, so we can't determine the type of
@@ -775,11 +789,11 @@ pub(crate) fn get_meta_path(path: &Path) -> PathBuf {
     meta_path
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 /// A [`PathBuf`] [`Stream`] implementation that immediately returns nothing.
 struct EmptyPathStream;
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 impl Stream for EmptyPathStream {
     type Item = PathBuf;
 

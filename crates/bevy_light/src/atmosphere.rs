@@ -2,36 +2,49 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 use bevy_asset::{Asset, AssetEvent, AssetId, Handle};
-use bevy_camera::Hdr;
 use bevy_color::{ColorToComponents, Gray, LinearRgba};
+use bevy_curve::Curve;
+use bevy_curve::{FunctionCurve, Interval, SampleAutoCurve};
 use bevy_ecs::{
     component::Component,
+    lifecycle::HookContext,
     message::MessageReader,
     system::{Res, ResMut},
+    template::FromTemplate,
+    world::DeferredWorld,
 };
 use bevy_image::Image;
-use bevy_math::curve::{FunctionCurve, Interval, SampleAutoCurve};
-use bevy_math::{ops, Curve, FloatPow, Vec3};
+use bevy_math::{ops, FloatPow, Vec3};
 use bevy_platform::collections::HashSet;
 use bevy_reflect::TypePath;
+use bevy_transform::components::GlobalTransform;
 use core::f32::{self, consts::PI};
 use smallvec::SmallVec;
 use wgpu_types::TextureFormat;
 
-/// Enables atmospheric scattering for an HDR camera.
-#[derive(Clone, Component)]
-#[require(Hdr)]
+/// Atmosphere for one planet. The entity's [`GlobalTransform`] is the planet center in world space.
+///
+/// Add `AtmosphereSettings` to each 3D camera that should use it, the nearest atmosphere is used for rendering.
+///
+/// If [`GlobalTransform`] is still [`Default`] when this component is first added, it is placed `radius` units directly below the origin on the `Y` axis, so that the planet's normal is roughly `Vec3::Y` around the origin, likely where your camera/scene is located. Unless you're making a game set in space, this is probably what you want. Otherwise, feel free to override this default by setting a transform manually.
+///
+/// The scale on [`GlobalTransform`] rescales the planet in world space. Tune it with the radius offset
+/// when your scene uses other units, like kilometer-sized scenes.
+/// The rotation is ignored because the atmosphere is spherically symmetric.
+#[derive(Clone, Component, FromTemplate)]
+#[require(GlobalTransform)]
+#[component(on_add = set_default_transform)]
 pub struct Atmosphere {
     /// Radius of the planet
     ///
     /// units: m
-    pub bottom_radius: f32,
+    pub inner_radius: f32,
 
     /// Radius at which we consider the atmosphere to 'end' for our
     /// calculations (from center of planet)
     ///
     /// units: m
-    pub top_radius: f32,
+    pub outer_radius: f32,
 
     /// An approximation of the average albedo (or color, roughly) of the
     /// planet's surface. This is used when calculating multiscattering.
@@ -44,15 +57,32 @@ pub struct Atmosphere {
     pub medium: Handle<ScatteringMedium>,
 }
 
+fn set_default_transform(mut world: DeferredWorld<'_>, HookContext { entity, .. }: HookContext) {
+    let Some(inner_radius) = world.get::<Atmosphere>(entity).map(|a| a.inner_radius) else {
+        unreachable!("on_add hooks guarantee the component is present");
+    };
+
+    if let Some(mut transform) = world.get_mut::<GlobalTransform>(entity)
+        && *transform == GlobalTransform::default()
+    {
+        *transform = GlobalTransform::from_translation(-Vec3::Y * inner_radius);
+    }
+}
+
+/// Height of [`Atmosphere::earth`], i.e. the distance between its inner and outer radius.
+///
+/// units: m
+pub const EARTH_ATMOSPHERE_HEIGHT: f32 = 100_000.0;
+
 impl Atmosphere {
     /// An atmosphere like that of earth. Use this with a [`ScatteringMedium::earth`] handle.
     pub fn earth(medium: Handle<ScatteringMedium>) -> Self {
-        const EARTH_BOTTOM_RADIUS: f32 = 6_360_000.0;
-        const EARTH_TOP_RADIUS: f32 = 6_460_000.0;
+        const EARTH_INNER_RADIUS: f32 = 6_360_000.0;
+        const EARTH_OUTER_RADIUS: f32 = EARTH_INNER_RADIUS + EARTH_ATMOSPHERE_HEIGHT;
         const EARTH_ALBEDO: Vec3 = Vec3::splat(0.3);
         Self {
-            bottom_radius: EARTH_BOTTOM_RADIUS,
-            top_radius: EARTH_TOP_RADIUS,
+            inner_radius: EARTH_INNER_RADIUS,
+            outer_radius: EARTH_OUTER_RADIUS,
             ground_albedo: EARTH_ALBEDO,
             medium,
         }
@@ -64,12 +94,12 @@ impl Atmosphere {
     ///
     /// [Seidelmann et al. 2007, Table 4]: https://doi.org/10.1007/s10569-007-9072-y
     pub fn mars(medium: Handle<ScatteringMedium>) -> Self {
-        const MARS_BOTTOM_RADIUS: f32 = 3_389_500.0;
-        const MARS_TOP_RADIUS: f32 = 3_509_500.0;
+        const MARS_INNER_RADIUS: f32 = 3_389_500.0;
+        const MARS_OUTER_RADIUS: f32 = 3_509_500.0;
         const MARS_ALBEDO: Vec3 = Vec3::splat(0.1);
         Self {
-            bottom_radius: MARS_BOTTOM_RADIUS,
-            top_radius: MARS_TOP_RADIUS,
+            inner_radius: MARS_INNER_RADIUS,
+            outer_radius: MARS_OUTER_RADIUS,
             ground_albedo: MARS_ALBEDO,
             medium,
         }
@@ -163,13 +193,22 @@ impl ScatteringMedium {
         self
     }
 
-    /// Returns a scattering medium representing an earth atmosphere.
+    /// Returns a scattering medium representing an earth atmosphere, for use with
+    /// [`Atmosphere::earth`].
     ///
-    /// Uses physically-based scale heights from Earth's atmosphere, assuming
-    /// a 60 km atmosphere height:
+    /// Uses the parameters from [Bruneton 2017] and [Hillaire 2020]:
     /// - Rayleigh (molecular) scattering: 8 km scale height
     /// - Mie (aerosol) scattering: 1.2 km scale height
+    /// - Ozone absorption: a 30 km wide layer peaking at 25 km altitude
+    ///
+    /// [Bruneton 2017]: https://ebruneton.github.io/precomputed_atmospheric_scattering/
+    /// [Hillaire 2020]: https://sebh.github.io/publications/egsr2020.pdf
     pub fn earth(falloff_resolution: u32, phase_resolution: u32) -> Self {
+        const RAYLEIGH_SCALE_HEIGHT: f32 = 8_000.0;
+        const MIE_SCALE_HEIGHT: f32 = 1_200.0;
+        const OZONE_PEAK_ALTITUDE: f32 = 25_000.0;
+        const OZONE_LAYER_WIDTH: f32 = 30_000.0;
+
         Self::new(
             falloff_resolution,
             phase_resolution,
@@ -178,14 +217,18 @@ impl ScatteringMedium {
                 ScatteringTerm {
                     absorption: Vec3::ZERO,
                     scattering: Vec3::new(5.802e-6, 13.558e-6, 33.100e-6),
-                    falloff: Falloff::Exponential { scale: 8.0 / 60.0 },
+                    falloff: Falloff::Exponential {
+                        scale: RAYLEIGH_SCALE_HEIGHT / EARTH_ATMOSPHERE_HEIGHT,
+                    },
                     phase: PhaseFunction::Rayleigh,
                 },
                 // Mie scattering Term
                 ScatteringTerm {
-                    absorption: Vec3::splat(3.996e-6),
-                    scattering: Vec3::splat(0.444e-6),
-                    falloff: Falloff::Exponential { scale: 1.2 / 60.0 },
+                    absorption: Vec3::splat(0.444e-6),
+                    scattering: Vec3::splat(3.996e-6),
+                    falloff: Falloff::Exponential {
+                        scale: MIE_SCALE_HEIGHT / EARTH_ATMOSPHERE_HEIGHT,
+                    },
                     phase: PhaseFunction::Mie { asymmetry: 0.8 },
                 },
                 // Ozone scattering Term
@@ -193,8 +236,8 @@ impl ScatteringMedium {
                     absorption: Vec3::new(0.650e-6, 1.881e-6, 0.085e-6),
                     scattering: Vec3::ZERO,
                     falloff: Falloff::Tent {
-                        center: 0.75,
-                        width: 0.3,
+                        center: 1.0 - OZONE_PEAK_ALTITUDE / EARTH_ATMOSPHERE_HEIGHT,
+                        width: OZONE_LAYER_WIDTH / EARTH_ATMOSPHERE_HEIGHT,
                     },
                     phase: PhaseFunction::Isotropic,
                 },
@@ -307,11 +350,13 @@ pub enum Falloff {
     /// When paired with an absolute "falloff distance" like the distance from
     /// Earth's surface to the edge of space, this is analogous to the "height
     /// scale" value common in atmospheric scattering literature, though it will
-    /// diverge from this for large or negative `scale` values.
+    /// diverge from this for large or negative `scale` values. For an
+    /// [`Atmosphere`], `scale` is the scale height divided by
+    /// `outer_radius - inner_radius`.
     ///
     /// f(1) = 1
     /// f(0) = 0
-    /// f(p) = (e^((1-p)/s) - e^(1/s))/(e - e^(1/s))
+    /// f(p) = (e^(-(1-p)/s) - e^(-1/s))/(1 - e^(-1/s))
     Exponential {
         /// The "scale" of the exponential falloff. Values closer to zero will
         /// produce steeper falloff, and values farther from zero will produce

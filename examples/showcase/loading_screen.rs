@@ -146,7 +146,7 @@ fn load_level_1(
     loading_data.loading_assets.push(fox.clone().into());
     // Spawn the fox.
     commands.spawn((
-        SceneRoot(fox.clone()),
+        WorldAssetRoot(fox.clone()),
         Transform::from_xyz(0.0, 0.0, 0.0),
         LevelComponents,
     ));
@@ -180,7 +180,7 @@ fn load_level_2(
     loading_data
         .loading_assets
         .push(helmet_scene.clone().into());
-    commands.spawn((SceneRoot(helmet_scene.clone()), LevelComponents));
+    commands.spawn((WorldAssetRoot(helmet_scene.clone()), LevelComponents));
 
     // Spawn the light.
     commands.spawn((
@@ -239,6 +239,7 @@ fn load_loading_screen(mut commands: Commands) {
         Camera2d,
         Camera {
             order: 1,
+            clear_color: ClearColorConfig::None,
             ..default()
         },
         LoadingScreen,

@@ -1,6 +1,12 @@
+//! Tools to transform an [`Asset`] into an asset of a different type.
+//!
+//! This module is generally used in conjunction with [`asset processing`](crate::processor).
+//!
+//! See [`AssetTransformer`] for details.
+
 use crate::{
-    meta::Settings, Asset, AssetId, ErasedLoadedAsset, Handle, LabeledAsset, UntypedAssetId,
-    UntypedHandle,
+    meta::Settings, Asset, AssetId, ErasedLoadedAsset, Handle, LabeledAsset, LoadedAsset,
+    UntypedAssetId, UntypedHandle,
 };
 use alloc::{boxed::Box, vec::Vec};
 use atomicow::CowArc;
@@ -8,6 +14,7 @@ use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_reflect::TypePath;
 use bevy_tasks::ConditionalSendFuture;
 use core::{
+    any::Any,
     borrow::Borrow,
     convert::Infallible,
     hash::Hash,
@@ -66,16 +73,13 @@ impl<A: Asset> DerefMut for TransformedAsset<A> {
 
 impl<A: Asset> TransformedAsset<A> {
     /// Creates a new [`TransformedAsset`] from `asset` if its internal value matches `A`.
-    pub fn from_loaded(asset: ErasedLoadedAsset) -> Option<Self> {
-        if let Ok(value) = asset.value.downcast::<A>() {
-            return Some(TransformedAsset {
-                value: *value,
-                labeled_assets: asset.labeled_assets,
-                label_to_asset_index: asset.label_to_asset_index,
-                asset_id_to_asset_index: asset.asset_id_to_asset_index,
-            });
+    pub fn from_loaded(asset: LoadedAsset<A>) -> Self {
+        TransformedAsset {
+            value: asset.value,
+            labeled_assets: asset.labeled_assets,
+            label_to_asset_index: asset.label_to_asset_index,
+            asset_id_to_asset_index: asset.asset_id_to_asset_index,
         }
-        None
     }
 
     /// Creates a new [`TransformedAsset`] from `asset`, transferring the `labeled_assets` from this [`TransformedAsset`] to the new one
@@ -115,7 +119,7 @@ impl<A: Asset> TransformedAsset<A> {
     {
         let index = self.label_to_asset_index.get(label)?;
         let labeled = &mut self.labeled_assets[*index];
-        let value = labeled.asset.value.downcast_mut::<B>()?;
+        let value = (&mut *labeled.asset.value as &mut dyn Any).downcast_mut::<B>()?;
         Some(TransformedSubAsset {
             value,
             labeled_assets: &mut labeled.asset.labeled_assets,
@@ -139,17 +143,13 @@ impl<A: Asset> TransformedAsset<A> {
     ///
     /// This can be used to get the asset from its handle since `&Handle` implements
     /// [`Into<AssetId<B>>`].
-    pub fn get_labeled_by_id<B: Asset, Q>(
+    pub fn get_labeled_by_id<B: Asset>(
         &mut self,
         id: impl Into<AssetId<B>>,
-    ) -> Option<TransformedSubAsset<'_, B>>
-    where
-        CowArc<'static, str>: Borrow<Q>,
-        Q: ?Sized + Hash + Eq,
-    {
+    ) -> Option<TransformedSubAsset<'_, B>> {
         let index = self.asset_id_to_asset_index.get(&id.into().untyped())?;
         let labeled = &mut self.labeled_assets[*index];
-        let value = labeled.asset.value.downcast_mut::<B>()?;
+        let value = (&mut *labeled.asset.value as &mut dyn Any).downcast_mut::<B>()?;
         Some(TransformedSubAsset {
             value,
             labeled_assets: &mut labeled.asset.labeled_assets,
@@ -162,14 +162,10 @@ impl<A: Asset> TransformedAsset<A> {
     ///
     /// This can be used to get the asset from its handle since `&UntypedHandle` implements
     /// [`Into<UntypedAssetId>`].
-    pub fn get_erased_labeled_by_id<Q>(
+    pub fn get_erased_labeled_by_id(
         &self,
         id: impl Into<UntypedAssetId>,
-    ) -> Option<&ErasedLoadedAsset>
-    where
-        CowArc<'static, str>: Borrow<Q>,
-        Q: ?Sized + Hash + Eq,
-    {
+    ) -> Option<&ErasedLoadedAsset> {
         let index = self.asset_id_to_asset_index.get(&id.into())?;
         let labeled = &self.labeled_assets[*index];
         Some(&labeled.asset)
@@ -265,7 +261,7 @@ impl<'a, A: Asset> DerefMut for TransformedSubAsset<'a, A> {
 impl<'a, A: Asset> TransformedSubAsset<'a, A> {
     /// Creates a new [`TransformedSubAsset`] from `asset` if its internal value matches `A`.
     pub fn from_loaded(asset: &'a mut ErasedLoadedAsset) -> Option<Self> {
-        let value = asset.value.downcast_mut::<A>()?;
+        let value = (&mut *asset.value as &mut dyn Any).downcast_mut::<A>()?;
         Some(TransformedSubAsset {
             value,
             labeled_assets: &mut asset.labeled_assets,
@@ -294,7 +290,7 @@ impl<'a, A: Asset> TransformedSubAsset<'a, A> {
     {
         let index = self.label_to_asset_index.get(label)?;
         let labeled = &mut self.labeled_assets[*index];
-        let value = labeled.asset.value.downcast_mut::<B>()?;
+        let value = (&mut *labeled.asset.value as &mut dyn Any).downcast_mut::<B>()?;
         Some(TransformedSubAsset {
             value,
             labeled_assets: &mut labeled.asset.labeled_assets,
@@ -318,17 +314,13 @@ impl<'a, A: Asset> TransformedSubAsset<'a, A> {
     ///
     /// This can be used to get the asset from its handle since `&Handle` implements
     /// [`Into<AssetId<B>>`].
-    pub fn get_labeled_by_id<B: Asset, Q>(
+    pub fn get_labeled_by_id<B: Asset>(
         &mut self,
         id: impl Into<AssetId<B>>,
-    ) -> Option<TransformedSubAsset<'_, B>>
-    where
-        CowArc<'static, str>: Borrow<Q>,
-        Q: ?Sized + Hash + Eq,
-    {
+    ) -> Option<TransformedSubAsset<'_, B>> {
         let index = self.asset_id_to_asset_index.get(&id.into().untyped())?;
         let labeled = &mut self.labeled_assets[*index];
-        let value = labeled.asset.value.downcast_mut::<B>()?;
+        let value = (&mut *labeled.asset.value as &mut dyn Any).downcast_mut::<B>()?;
         Some(TransformedSubAsset {
             value,
             labeled_assets: &mut labeled.asset.labeled_assets,
@@ -341,14 +333,10 @@ impl<'a, A: Asset> TransformedSubAsset<'a, A> {
     ///
     /// This can be used to get the asset from its handle since `&UntypedHandle` implements
     /// [`Into<UntypedAssetId>`].
-    pub fn get_erased_labeled_by_id<Q>(
+    pub fn get_erased_labeled_by_id(
         &self,
         id: impl Into<UntypedAssetId>,
-    ) -> Option<&ErasedLoadedAsset>
-    where
-        CowArc<'static, str>: Borrow<Q>,
-        Q: ?Sized + Hash + Eq,
-    {
+    ) -> Option<&ErasedLoadedAsset> {
         let index = self.asset_id_to_asset_index.get(&id.into())?;
         let labeled = &self.labeled_assets[*index];
         Some(&labeled.asset)

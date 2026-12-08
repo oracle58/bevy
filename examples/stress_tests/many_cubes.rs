@@ -14,16 +14,19 @@ use argh::FromArgs;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::{NoCpuCulling, NoFrustumCulling},
+    core_pipeline::prepass::DepthPrepass,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
     light::NotShadowCaster,
     math::{
         ops::{cbrt, sqrt},
         DVec2, DVec3,
     },
+    mesh::MeshCompressionArgs,
     post_process::motion_blur::MotionBlur,
     prelude::*,
     render::{
         batching::NoAutomaticBatching,
+        occlusion_culling::OcclusionCulling,
         render_resource::{Extent3d, TextureDimension, TextureFormat},
         view::NoIndirectDrawing,
     },
@@ -36,7 +39,7 @@ use rand::{seq::IndexedRandom, RngExt, SeedableRng};
 #[derive(FromArgs, Resource)]
 /// `many_cubes` stress test
 struct Args {
-    /// how the cube instances should be positioned.
+    /// how the mesh instances should be positioned.
     #[argh(option, default = "Layout::Sphere")]
     layout: Layout,
 
@@ -56,7 +59,11 @@ struct Args {
     #[argh(option, default = "1")]
     mesh_count: usize,
 
-    /// the number of cubes
+    /// replace cubes with UV spheres with 40 sectors and 40 stacks.
+    #[argh(switch)]
+    spheres: bool,
+
+    /// the number of mesh instances.
     #[argh(option, default = "1600000")]
     instance_count: usize,
 
@@ -76,6 +83,14 @@ struct Args {
     #[argh(switch)]
     no_cpu_culling: bool,
 
+    /// enable the depth prepass for the camera.
+    #[argh(switch)]
+    depth_prepass: bool,
+
+    /// enable GPU occlusion culling for the camera, including the depth prepass.
+    #[argh(switch)]
+    occlusion_culling: bool,
+
     /// whether to enable directional light cascaded shadow mapping.
     #[argh(switch)]
     shadows: bool,
@@ -91,6 +106,10 @@ struct Args {
     /// whether to enable motion blur.
     #[argh(switch)]
     motion_blur: bool,
+
+    /// whether to enable mesh compression.
+    #[argh(switch)]
+    mesh_compression: bool,
 }
 
 #[derive(Default, Clone, PartialEq)]
@@ -124,6 +143,13 @@ fn main() {
     let args = Args::from_args(&[], &[]).unwrap();
 
     let mut app = App::new();
+    if args.depth_prepass || args.occlusion_culling {
+        app.register_required_components::<Camera3d, DepthPrepass>();
+    }
+    if args.occlusion_culling {
+        app.register_required_components::<Camera3d, OcclusionCulling>();
+    }
+
     app.add_plugins((
         DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -424,6 +450,16 @@ fn init_materials(
     materials
 }
 
+fn compress_mesh(args: &Args, mesh: impl Into<Mesh>) -> Mesh {
+    if args.mesh_compression {
+        mesh.into()
+            .compressed_mesh(&MeshCompressionArgs::regular())
+            .unwrap()
+    } else {
+        mesh.into()
+    }
+}
+
 fn init_meshes(args: &Args, assets: &mut Assets<Mesh>) -> Vec<(Handle<Mesh>, Transform)> {
     let capacity = args.mesh_count.max(1);
 
@@ -434,21 +470,29 @@ fn init_meshes(args: &Args, assets: &mut Assets<Mesh>) -> Vec<(Handle<Mesh>, Tra
     std::iter::repeat_with(|| {
         let radius = radius_rng.random_range(0.25f32..=0.75f32);
         let (handle, transform) = match variant % 15 {
-            0 => (
-                assets.add(Cuboid {
-                    half_size: Vec3::splat(radius),
-                }),
-                Transform::IDENTITY,
-            ),
+            0 => {
+                let mesh: Mesh = if args.spheres {
+                    Sphere { radius }.mesh().uv(40, 40)
+                } else {
+                    Cuboid {
+                        half_size: Vec3::splat(radius),
+                    }
+                    .into()
+                };
+                (assets.add(compress_mesh(args, mesh)), Transform::IDENTITY)
+            }
             1 => (
-                assets.add(Capsule3d {
-                    radius,
-                    half_length: radius,
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Capsule3d {
+                        radius,
+                        half_length: radius,
+                    },
+                )),
                 Transform::IDENTITY,
             ),
             2 => (
-                assets.add(Circle { radius }),
+                assets.add(compress_mesh(args, Circle { radius })),
                 Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
             ),
             3 => {
@@ -459,60 +503,80 @@ fn init_meshes(args: &Args, assets: &mut Assets<Mesh>) -> Vec<(Handle<Mesh>, Tra
                     *vertex = Vec2::new(c, s) * radius;
                 }
                 (
-                    assets.add(Triangle2d { vertices }),
+                    assets.add(compress_mesh(args, Triangle2d { vertices })),
                     Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
                 )
             }
             4 => (
-                assets.add(Rectangle {
-                    half_size: Vec2::splat(radius),
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Rectangle {
+                        half_size: Vec2::splat(radius),
+                    },
+                )),
                 Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
             ),
             v if (5..=8).contains(&v) => (
-                assets.add(RegularPolygon {
-                    circumcircle: Circle { radius },
-                    sides: v,
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    RegularPolygon {
+                        circumcircle: Circle { radius },
+                        sides: v,
+                    },
+                )),
                 Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
             ),
             9 => (
-                assets.add(Cylinder {
-                    radius,
-                    half_height: radius,
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Cylinder {
+                        radius,
+                        half_height: radius,
+                    },
+                )),
                 Transform::IDENTITY,
             ),
             10 => (
-                assets.add(Ellipse {
-                    half_size: Vec2::new(radius, 0.5 * radius),
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Ellipse {
+                        half_size: Vec2::new(radius, 0.5 * radius),
+                    },
+                )),
                 Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
             ),
             11 => (
-                assets.add(
+                assets.add(compress_mesh(
+                    args,
                     Plane3d {
                         normal: Dir3::NEG_Z,
-                        half_size: Vec2::splat(0.5),
-                    }
-                    .mesh()
-                    .size(radius, radius),
-                ),
+                        half_size: Vec2::splat(radius / 2.0),
+                    },
+                )),
                 Transform::IDENTITY,
             ),
-            12 => (assets.add(Sphere { radius }), Transform::IDENTITY),
+            12 => (
+                assets.add(compress_mesh(args, Sphere { radius })),
+                Transform::IDENTITY,
+            ),
             13 => (
-                assets.add(Torus {
-                    minor_radius: 0.5 * radius,
-                    major_radius: radius,
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Torus {
+                        minor_radius: 0.5 * radius,
+                        major_radius: radius,
+                    },
+                )),
                 Transform::IDENTITY.looking_at(Vec3::Y, Vec3::Y),
             ),
             14 => (
-                assets.add(Capsule2d {
-                    radius,
-                    half_length: radius,
-                }),
+                assets.add(compress_mesh(
+                    args,
+                    Capsule2d {
+                        radius,
+                        half_length: radius,
+                    },
+                )),
                 Transform::IDENTITY.looking_at(Vec3::Z, Vec3::Y),
             ),
             _ => unreachable!(),

@@ -3,11 +3,13 @@
 use argh::FromArgs;
 use bevy::{
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
+    gltf::GltfPlugin,
+    mesh::MeshCompressionArgs,
     post_process::motion_blur::MotionBlur,
     prelude::*,
-    scene::SceneInstanceReady,
     window::{PresentMode, WindowResolution},
     winit::WinitSettings,
+    world_serialization::WorldInstanceReady,
 };
 use chacha20::ChaCha8Rng;
 use core::{f32::consts::PI, str::FromStr};
@@ -129,6 +131,10 @@ struct Args {
     /// enable motion blur
     #[argh(switch)]
     motion_blur: bool,
+
+    /// whether to enable mesh compression.
+    #[argh(switch)]
+    mesh_compression: bool,
 }
 
 fn main() {
@@ -140,22 +146,32 @@ fn main() {
 
     App::new()
         .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: "Many Morph Targets".to_string(),
-                    present_mode: PresentMode::AutoNoVsync,
-                    resolution: WindowResolution::new(1920, 1080).with_scale_factor_override(1.0),
-                    ..Default::default()
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Many Morph Targets".to_string(),
+                        present_mode: PresentMode::AutoNoVsync,
+                        resolution: WindowResolution::new(1920, 1080)
+                            .with_scale_factor_override(1.0),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(GltfPlugin {
+                    mesh_compression: if args.mesh_compression {
+                        MeshCompressionArgs::regular()
+                    } else {
+                        MeshCompressionArgs::none()
+                    },
+                    ..default()
                 }),
-                ..Default::default()
-            }),
             FrameTimeDiagnosticsPlugin::default(),
             LogDiagnosticsPlugin::default(),
         ))
         .insert_resource(WinitSettings::continuous())
         .insert_resource(GlobalAmbientLight {
             brightness: 1000.0,
-            ..Default::default()
+            ..default()
         })
         .insert_resource(MorphAssets::default())
         .insert_resource(Rng(ChaCha8Rng::seed_from_u64(856673)))
@@ -168,14 +184,14 @@ fn main() {
 
 #[derive(Resource, Default)]
 struct MorphAssets {
-    scene: Handle<Scene>,
-    animations: Vec<(Handle<AnimationGraph>, AnimationNodeIndex)>,
+    scene: Handle<WorldAsset>,
+    animations: Vec<(Handle<BlendGraph>, BlendNodeIndex)>,
 }
 
 #[derive(Component, Clone)]
 struct AnimationToPlay {
-    graph_handle: Handle<AnimationGraph>,
-    index: AnimationNodeIndex,
+    graph_handle: Handle<BlendGraph>,
+    index: BlendNodeIndex,
     speed: f32,
 }
 
@@ -191,9 +207,11 @@ fn setup(
     mut commands: Commands,
     mut assets: ResMut<MorphAssets>,
     asset_server: Res<AssetServer>,
-    mut graphs: ResMut<Assets<AnimationGraph>>,
+    mut graphs: ResMut<Assets<BlendGraph>>,
     state: Res<State>,
 ) {
+    warn!(include_str!("warning_string.txt"));
+
     let (x_dim, _) = dims(state.slot_count);
 
     commands.spawn((
@@ -217,7 +235,7 @@ fn setup(
             MotionBlur {
                 // Use an unrealistically large shutter angle so that motion blur is clearly visible.
                 shutter_angle: 3.0,
-                ..Default::default()
+                ..default()
             },
             // MSAA and MotionBlur are not compatible on WebGL.
             #[cfg(all(feature = "webgl2", target_arch = "wasm32", not(feature = "webgpu")))]
@@ -231,7 +249,7 @@ fn setup(
         scene: asset_server.load(GltfAssetLabel::Scene(0).from_asset(ASSET_PATH)),
         animations: (0..3)
             .map(|gltf_index| {
-                let (graph, index) = AnimationGraph::from_clip(
+                let (graph, index) = BlendGraph::from_clip(
                     asset_server.load(GltfAssetLabel::Animation(gltf_index).from_asset(ASSET_PATH)),
                 );
                 (graphs.add(graph), index)
@@ -353,7 +371,7 @@ fn update(
             .spawn((
                 animation,
                 Transform::from_xyz(x, y, 0.0),
-                SceneRoot(assets.scene.clone()),
+                WorldAssetRoot(assets.scene.clone()),
             ))
             .observe(play_animation)
             .observe(set_weights)
@@ -364,7 +382,7 @@ fn update(
 }
 
 fn play_animation(
-    trigger: On<SceneInstanceReady>,
+    trigger: On<WorldInstanceReady>,
     mut commands: Commands,
     args: Res<Args>,
     children: Query<&Children>,
@@ -378,7 +396,7 @@ fn play_animation(
             if let Ok(mut player) = players.get_mut(child) {
                 commands
                     .entity(child)
-                    .insert(AnimationGraphHandle(animation_to_play.graph_handle.clone()));
+                    .insert(BlendGraphHandle(animation_to_play.graph_handle.clone()));
 
                 player
                     .play(animation_to_play.index)
@@ -390,7 +408,7 @@ fn play_animation(
 }
 
 fn set_weights(
-    trigger: On<SceneInstanceReady>,
+    trigger: On<WorldInstanceReady>,
     args: Res<Args>,
     children: Query<&Children>,
     mut weight_components: Query<&mut MorphWeights>,

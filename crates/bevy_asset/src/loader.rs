@@ -1,23 +1,26 @@
 use crate::{
     io::{AssetReaderError, MissingAssetSourceError, MissingProcessedAssetReaderError, Reader},
-    loader_builders::{Deferred, NestedLoader, StaticTyped},
+    loader_builders::NestedLoadBuilder,
     meta::{AssetHash, AssetMeta, AssetMetaDyn, ProcessedInfo, ProcessedInfoMinimal, Settings},
     path::AssetPath,
     Asset, AssetIndex, AssetLoadError, AssetServer, AssetServerMode, Assets, ErasedAssetIndex,
     Handle, UntypedAssetId, UntypedHandle,
 };
-use alloc::{boxed::Box, string::ToString, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
 use atomicow::CowArc;
 use bevy_ecs::{error::BevyError, world::World};
 use bevy_platform::collections::{hash_map::Entry, HashMap, HashSet};
 use bevy_reflect::TypePath;
 use bevy_tasks::{BoxedFuture, ConditionalSendFuture};
-use core::any::{Any, TypeId};
-use downcast_rs::{impl_downcast, Downcast};
+use core::{
+    any::{type_name, Any, TypeId},
+    convert::Infallible,
+};
 use ron::error::SpannedError;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+use tracing::error;
 
 /// Loads an [`Asset`] from a given byte [`Reader`]. This can accept [`AssetLoader::Settings`], which configure how the [`Asset`]
 /// should be loaded.
@@ -42,9 +45,7 @@ pub trait AssetLoader: TypePath + Send + Sync + 'static {
 
     /// Returns a list of extensions supported by this [`AssetLoader`], without the preceding dot.
     /// Note that users of this [`AssetLoader`] may choose to load files with a non-matching extension.
-    fn extensions(&self) -> &[&str] {
-        &[]
-    }
+    fn extensions(&self) -> &[&str];
 }
 
 /// Provides type-erased access to an [`AssetLoader`].
@@ -85,7 +86,7 @@ where
         mut load_context: LoadContext<'a>,
     ) -> BoxedFuture<'a, Result<ErasedLoadedAsset, BevyError>> {
         Box::pin(async move {
-            let settings = settings
+            let settings = (settings as &dyn Any)
                 .downcast_ref::<L::Settings>()
                 .expect("AssetLoader settings should match the loader type");
             let asset = <L as AssetLoader>::load(self, reader, settings, &mut load_context)
@@ -120,7 +121,7 @@ where
     }
 
     fn asset_type_name(&self) -> &'static str {
-        core::any::type_name::<L::Asset>()
+        type_name::<L::Asset>()
     }
 
     fn asset_type_id(&self) -> TypeId {
@@ -245,12 +246,15 @@ impl ErasedLoadedAsset {
     /// Cast (and take ownership) of the [`Asset`] value of the given type. This will return [`Some`] if
     /// the stored type matches `A` and [`None`] if it does not.
     pub fn take<A: Asset>(self) -> Option<A> {
-        self.value.downcast::<A>().map(|a| *a).ok()
+        (self.value as Box<dyn Any>)
+            .downcast::<A>()
+            .map(|a| *a)
+            .ok()
     }
 
     /// Retrieves a reference to the internal [`Asset`] type, if it matches the type `A`. Otherwise returns [`None`].
     pub fn get<A: Asset>(&self) -> Option<&A> {
-        self.value.downcast_ref::<A>()
+        (&*self.value as &dyn Any).downcast_ref::<A>()
     }
 
     /// Retrieves the [`TypeId`] of the stored [`Asset`] type.
@@ -288,35 +292,38 @@ impl ErasedLoadedAsset {
 
     /// Cast this loaded asset as the given type. If the type does not match,
     /// the original type-erased asset is returned.
-    #[expect(
-        clippy::result_large_err,
-        reason = "Returning the passed in ErasedLoadedAsset"
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(
+            clippy::result_large_err,
+            reason = "Returning the passed in ErasedLoadedAsset"
+        )
     )]
-    pub fn downcast<A: Asset>(mut self) -> Result<LoadedAsset<A>, ErasedLoadedAsset> {
-        match self.value.downcast::<A>() {
-            Ok(value) => Ok(LoadedAsset {
+    pub fn downcast<A: Asset>(self) -> Result<LoadedAsset<A>, ErasedLoadedAsset> {
+        // Any::downcast() loses the type on failure, so check manually
+        if (&*self.value as &dyn Any).is::<A>() {
+            let value = (self.value as Box<dyn Any>)
+                .downcast::<A>()
+                .expect("type was just checked with `is`");
+            Ok(LoadedAsset {
                 value: *value,
                 dependencies: self.dependencies,
                 loader_dependencies: self.loader_dependencies,
                 labeled_assets: self.labeled_assets,
                 label_to_asset_index: self.label_to_asset_index,
                 asset_id_to_asset_index: self.asset_id_to_asset_index,
-            }),
-            Err(value) => {
-                self.value = value;
-                Err(self)
-            }
+            })
+        } else {
+            Err(self)
         }
     }
 }
 
 /// A type erased container for an [`Asset`] value that is capable of inserting the [`Asset`] into a [`World`]'s [`Assets`] collection.
-pub(crate) trait AssetContainer: Downcast + Any + Send + Sync + 'static {
+pub(crate) trait AssetContainer: Any + Send + Sync {
     fn insert(self: Box<Self>, id: AssetIndex, world: &mut World);
     fn asset_type_name(&self) -> &'static str;
 }
-
-impl_downcast!(AssetContainer);
 
 impl<A: Asset> AssetContainer for A {
     fn insert(self: Box<Self>, index: AssetIndex, world: &mut World) {
@@ -328,31 +335,38 @@ impl<A: Asset> AssetContainer for A {
     }
 
     fn asset_type_name(&self) -> &'static str {
-        core::any::type_name::<A>()
+        type_name::<A>()
     }
 }
 
-/// An error that occurs when attempting to call [`NestedLoader::load`] which
-/// is configured to work [immediately].
-///
-/// [`NestedLoader::load`]: crate::NestedLoader::load
-/// [immediately]: crate::Immediate
+/// An error that occurs when attempting an async load using [`NestedLoadBuilder`].
 #[derive(Error, Debug)]
 pub enum LoadDirectError {
+    /// The asset path was empty.
+    #[error("Attempted to load an asset with an empty path \"{0}\"")]
+    EmptyPath(AssetPath<'static>),
+    /// Loading an asset path with a subasset at the end is unsupported. See issue [#18291].
+    ///
+    /// [#18291]: https://github.com/bevyengine/bevy/issues/18291
     #[error("Requested to load an asset path ({0:?}) with a subasset, but this is unsupported. See issue #18291")]
     RequestedSubasset(AssetPath<'static>),
+    /// A general [`AssetLoadError`] for an asset dependency.
     #[error("Failed to load dependency {dependency:?} {error}")]
     LoadError {
+        /// Which dependency failed.
         dependency: AssetPath<'static>,
-        error: AssetLoadError,
+        /// The original error for that dependency.
+        error: Box<AssetLoadError>,
     },
 }
 
 /// An error that occurs while deserializing [`AssetMeta`].
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum DeserializeMetaError {
+    /// Failed to deserialize the asset metadata.
     #[error("Failed to deserialize asset meta: {0:?}")]
     DeserializeSettings(#[from] SpannedError),
+    /// Failed to deserialize the minimal asset metadata.
     #[error("Failed to deserialize minimal asset meta: {0:?}")]
     DeserializeMinimal(SpannedError),
 }
@@ -476,8 +490,8 @@ impl<'a> LoadContext<'a> {
         label: impl Into<CowArc<'static, str>>,
         asset: A,
     ) -> Handle<A> {
-        self.labeled_asset_scope(label, |_| Ok::<_, ()>(asset))
-            .expect("the closure returns Ok")
+        let Ok(handle) = self.labeled_asset_scope(label, |_| Ok::<_, Infallible>(asset));
+        handle
     }
 
     /// Add a [`LoadedAsset`] that is a "labeled sub asset" of the root path of this load context.
@@ -490,15 +504,45 @@ impl<'a> LoadContext<'a> {
         label: impl Into<CowArc<'static, str>>,
         loaded_asset: LoadedAsset<A>,
     ) -> Handle<A> {
-        let label = label.into();
-        let loaded_asset: ErasedLoadedAsset = loaded_asset.into();
+        self.add_erased_loaded_labeled_asset_internal(
+            label.into(),
+            loaded_asset.into(),
+            Some(type_name::<A>()),
+        )
+        .typed_debug_checked()
+    }
+
+    /// Adds an [`ErasedLoadedAsset`] that is a "labeled sub asset" of the root path of this load
+    /// context. This can be used in combination with [`LoadContext::begin_labeled_asset`] to
+    /// parallelize sub asset loading.
+    ///
+    /// See [`AssetPath`] for more on labeled assets.
+    pub fn add_erased_loaded_labeled_asset(
+        &mut self,
+        label: impl Into<CowArc<'static, str>>,
+        loaded_asset: ErasedLoadedAsset,
+    ) -> UntypedHandle {
+        self.add_erased_loaded_labeled_asset_internal(label.into(), loaded_asset, None)
+    }
+
+    /// Internal versions of the above that are type erased, but still may include `type_name` for
+    /// debug information.
+    fn add_erased_loaded_labeled_asset_internal(
+        &mut self,
+        label: CowArc<'static, str>,
+        loaded_asset: ErasedLoadedAsset,
+        type_name: Option<&str>,
+    ) -> UntypedHandle {
         let labeled_path = self.asset_path.clone().with_label(label.clone());
-        let handle = self
-            .asset_server
-            .get_or_create_path_handle(labeled_path, None);
+        let handle = self.asset_server.get_or_create_path_handle_erased(
+            labeled_path,
+            loaded_asset.asset_type_id(),
+            type_name,
+            None,
+        );
         let asset = LabeledAsset {
             asset: loaded_asset,
-            handle: handle.clone().untyped(),
+            handle: handle.clone(),
         };
         match self.label_to_asset_index.entry(label) {
             Entry::Occupied(entry) => {
@@ -513,7 +557,7 @@ impl<'a> LoadContext<'a> {
             Entry::Vacant(entry) => {
                 entry.insert(self.labeled_assets.len());
                 self.asset_id_to_asset_index
-                    .insert(handle.id().untyped(), self.labeled_assets.len());
+                    .insert(handle.id(), self.labeled_assets.len());
                 self.labeled_assets.push(asset);
             }
         }
@@ -560,18 +604,43 @@ impl<'a> LoadContext<'a> {
         &self.asset_path
     }
 
-    /// Reads the asset at the given path and returns its bytes
+    /// Reads the asset at the given path and returns its bytes.
+    #[deprecated = "Use `LoadContext::read_asset` instead."]
+    #[expect(deprecated, reason = "Deprecated error type for deprecated function")]
     pub async fn read_asset_bytes<'b, 'c>(
         &'b mut self,
         path: impl Into<AssetPath<'c>>,
     ) -> Result<Vec<u8>, ReadAssetBytesError> {
         let path = path.into();
+        let mut reader = self.read_asset(path.clone()).await?;
+        let mut bytes = vec![];
+        reader
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|source| ReadAssetBytesError::Io {
+                path: path.path().to_path_buf(),
+                source,
+            })?;
+        Ok(bytes)
+    }
+
+    /// Reads the asset at the given path and returns its reader.
+    pub async fn read_asset<'b>(
+        &'b mut self,
+        path: impl Into<AssetPath<'b>>,
+    ) -> Result<Box<dyn Reader + 'b>, ReadAssetError> {
+        let path = path.into();
+        if path.path() == Path::new("") {
+            error!("Attempted to load an asset with an empty path \"{path}\"!");
+            return Err(ReadAssetError::EmptyPath(path.into_owned()));
+        }
+
         let source = self.asset_server.get_source(path.source())?;
         let asset_reader = match self.asset_server.mode() {
             AssetServerMode::Unprocessed => source.reader(),
             AssetServerMode::Processed => source.processed_reader()?,
         };
-        let mut reader = asset_reader.read(path.path()).await?;
+        let reader = asset_reader.read(path.path_cow()).await?;
         let hash = if self.populate_hashes {
             // NOTE: ensure meta is read while the asset bytes reader is still active to ensure transactionality
             // See `ProcessorGatedReader` for more info
@@ -580,21 +649,13 @@ impl<'a> LoadContext<'a> {
                 .map_err(DeserializeMetaError::DeserializeMinimal)?;
             let processed_info = minimal
                 .processed_info
-                .ok_or(ReadAssetBytesError::MissingAssetHash)?;
+                .ok_or(ReadAssetError::MissingAssetHash)?;
             processed_info.full_hash
         } else {
             Default::default()
         };
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|source| ReadAssetBytesError::Io {
-                path: path.path().to_path_buf(),
-                source,
-            })?;
         self.loader_dependencies.insert(path.clone_owned(), hash);
-        Ok(bytes)
+        Ok(reader)
     }
 
     /// Returns a handle to an asset of type `A` with the label `label`. This [`LoadContext`] must produce an asset of the
@@ -605,7 +666,7 @@ impl<'a> LoadContext<'a> {
         label: impl Into<CowArc<'b, str>>,
     ) -> Handle<A> {
         let path = self.asset_path.clone().with_label(label);
-        let handle = self.asset_server.get_or_create_path_handle::<A>(path, None);
+        let handle = self.asset_server.get_or_create_path_handle(path, None);
         // `get_or_create_path_handle` always returns a Strong variant, so we are safe to unwrap.
         let index = (&handle).try_into().unwrap();
         self.dependencies.insert(index);
@@ -621,7 +682,7 @@ impl<'a> LoadContext<'a> {
 
     /// Returns the labeled asset given its asset ID if it exists.
     ///
-    /// This can be used to get the asset from its handle since `&Handle` implemented
+    /// This can be used to get the asset from its handle since `&Handle` implements
     /// [`Into<UntypedAssetId>`].
     pub fn get_labeled_by_id(&self, id: impl Into<UntypedAssetId>) -> Option<&ErasedLoadedAsset> {
         let index = self.asset_id_to_asset_index.get(&id.into())?;
@@ -650,7 +711,7 @@ impl<'a> LoadContext<'a> {
             .await
             .map_err(|error| LoadDirectError::LoadError {
                 dependency: path.clone(),
-                error,
+                error: Box::new(error),
             })?;
         let hash = processed_info.map(|i| i.full_hash).unwrap_or_default();
         self.loader_dependencies.insert(path, hash);
@@ -659,8 +720,8 @@ impl<'a> LoadContext<'a> {
 
     /// Create a builder for loading nested assets in this context.
     #[must_use]
-    pub fn loader(&mut self) -> NestedLoader<'a, '_, StaticTyped, Deferred> {
-        NestedLoader::new(self)
+    pub fn load_builder(&mut self) -> NestedLoadBuilder<'a, '_> {
+        NestedLoadBuilder::new(self)
     }
 
     /// Retrieves a handle for the asset at the given path and adds that path as a dependency of the asset.
@@ -670,15 +731,17 @@ impl<'a> LoadContext<'a> {
     /// If the current context is configured to not load dependencies automatically (ex: [`AssetProcessor`](crate::processor::AssetProcessor)),
     /// a load will not be kicked off automatically. It is then the calling context's responsibility to begin a load if necessary.
     ///
-    /// If you need to override asset settings, asset type, or load directly, please see [`LoadContext::loader`].
+    /// If you need to override asset settings, asset type, or load directly, please see [`LoadContext::load_builder`].
     pub fn load<'b, A: Asset>(&mut self, path: impl Into<AssetPath<'b>>) -> Handle<A> {
-        self.loader().load(path)
+        self.load_builder().load(path)
     }
 }
 
-/// An error produced when calling [`LoadContext::read_asset_bytes`]
+/// An error produced when calling [`LoadContext::read_asset`]
 #[derive(Error, Debug)]
-pub enum ReadAssetBytesError {
+pub enum ReadAssetError {
+    #[error("Attempted to load an asset with an empty path \"{0}\"")]
+    EmptyPath(AssetPath<'static>),
     #[error(transparent)]
     DeserializeMetaError(#[from] DeserializeMetaError),
     #[error(transparent)]
@@ -687,12 +750,21 @@ pub enum ReadAssetBytesError {
     MissingAssetSourceError(#[from] MissingAssetSourceError),
     #[error(transparent)]
     MissingProcessedAssetReaderError(#[from] MissingProcessedAssetReaderError),
+    #[error("The LoadContext for this read_asset call requires hash metadata, but it was not provided. This is likely an internal implementation error.")]
+    MissingAssetHash,
+}
+
+/// An error produced when calling [`LoadContext::read_asset_bytes`]
+#[deprecated = "Use `ReadAssetError` instead."]
+#[derive(Error, Debug)]
+pub enum ReadAssetBytesError {
+    /// Error while trying to get the reader for the asset.
+    #[error(transparent)]
+    ReadAssetError(#[from] ReadAssetError),
     /// Encountered an I/O error while loading an asset.
     #[error("Encountered an io error while loading asset at `{}`: {source}", path.display())]
     Io {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("The LoadContext for this read_asset_bytes call requires hash metadata, but it was not provided. This is likely an internal implementation error.")]
-    MissingAssetHash,
 }

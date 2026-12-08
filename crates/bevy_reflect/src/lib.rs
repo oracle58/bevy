@@ -220,7 +220,7 @@
 //! });
 //!
 //! // `dynamic` will be a `DynamicStruct` representing a `MyStruct`
-//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic();
+//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic().unwrap();
 //! assert!(dynamic.represents::<MyStruct>());
 //! ```
 //!
@@ -253,7 +253,7 @@
 //!   foo: 123
 //! });
 //!
-//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic();
+//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic().unwrap();
 //! let value = dynamic.try_take::<MyStruct>().unwrap(); // PANIC!
 //! ```
 //!
@@ -278,7 +278,7 @@
 //!   foo: 123
 //! });
 //!
-//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic();
+//! let dynamic: Box<dyn PartialReflect> = original.to_dynamic().unwrap();
 //! let value = <MyStruct as FromReflect>::from_reflect(&*dynamic).unwrap(); // OK!
 //! ```
 //!
@@ -403,18 +403,19 @@
 //! and the value is the serialized data.
 //! The `TypedReflectSerializer` will simply output the serialized data.
 //!
-//! The `ReflectDeserializer` can be used to deserialize this map and return a `Box<dyn Reflect>`,
-//! where the underlying type will be a dynamic type representing some concrete type (except for opaque types).
-//!
-//! Again, it's important to remember that dynamic types may need to be converted to their concrete counterparts
-//! in order to be used in certain cases.
-//! This can be achieved using [`FromReflect`].
+//! The `ReflectDeserializer` can be used to deserialize this map and return a `Box<dyn PartialReflect>`.
+//! Unless the type registers its own deserialization (such as [`ReflectDeserialize`]),
+//! the data is first deserialized into a dynamic type representing the concrete type.
+//! If the type registers [`ReflectFromReflect`], the deserializer then tries to convert
+//! this dynamic value into the concrete type.
+//! If it doesn't, or the conversion fails, the dynamic value is returned and may need to be
+//! converted manually (for example, using [`PartialReflect::apply`]).
 //!
 //! ```
 //! # use serde::de::DeserializeSeed;
 //! # use bevy_reflect::{
 //! #     serde::{ReflectSerializer, ReflectDeserializer},
-//! #     Reflect, PartialReflect, FromReflect, TypeRegistry
+//! #     Reflect, PartialReflect, TypeRegistry
 //! # };
 //! #[derive(Reflect, PartialEq, Debug)]
 //! struct MyStruct {
@@ -439,10 +440,7 @@
 //!   &mut ron::Deserializer::from_str(&serialized_value).unwrap()
 //! ).unwrap();
 //!
-//! // Convert
-//! let converted_value = <MyStruct as FromReflect>::from_reflect(&*deserialized_value).unwrap();
-//!
-//! assert_eq!(original_value, converted_value);
+//! assert_eq!(original_value, deserialized_value.try_take::<MyStruct>().unwrap());
 //! ```
 //!
 //! # Limitations
@@ -596,6 +594,7 @@ extern crate alloc;
 extern crate self as bevy_reflect;
 
 pub mod array;
+pub mod display;
 mod error;
 mod fields;
 mod from_reflect;
@@ -613,12 +612,14 @@ pub mod set;
 pub mod structs;
 pub mod tuple;
 pub mod tuple_struct;
-mod type_info;
+mod type_data;
 mod type_path;
 mod type_registry;
 
 mod impls {
     mod alloc;
+    #[cfg(feature = "annotations")]
+    mod annotations;
     mod bevy_platform;
     mod core;
     mod foldhash;
@@ -644,11 +645,16 @@ mod impls {
     mod wgpu_types;
 }
 
+#[cfg(feature = "annotations")]
+pub use bevy_annotations as annotations;
 pub mod attributes;
+pub mod convert;
 pub mod enums;
 mod generics;
+mod info;
 pub mod serde;
 pub mod std_traits;
+pub mod ty;
 #[cfg(feature = "debug_stack")]
 mod type_info_stack;
 pub mod utility;
@@ -676,13 +682,15 @@ pub use error::*;
 pub use fields::*;
 pub use from_reflect::*;
 pub use generics::*;
+pub use info::*;
 pub use is::*;
 pub use kind::*;
 pub use path::*;
 pub use reflect::*;
 pub use reflectable::*;
 pub use remote::*;
-pub use type_info::*;
+pub use ty::*;
+pub use type_data::*;
 pub use type_path::*;
 pub use type_registry::*;
 
@@ -708,6 +716,7 @@ pub mod __macro_exports {
         pub use ::alloc::{
             borrow::{Cow, ToOwned},
             boxed::Box,
+            format,
             string::ToString,
         };
     }
@@ -773,7 +782,7 @@ pub mod __macro_exports {
         mod __automatic_type_registration_impl {
             use super::*;
 
-            pub use inventory;
+            pub use ::inventory;
 
             /// Stores type registration functions
             pub struct AutomaticReflectRegistrations(pub fn(&mut TypeRegistry));
@@ -1075,7 +1084,7 @@ mod tests {
 
         let foo = Foo { a: 1 };
         assert!(foo.reflect_hash().is_some());
-        let dynamic = foo.to_dynamic_struct();
+        let dynamic = foo.to_dynamic_struct().unwrap();
 
         let mut map = DynamicMap::default();
         map.insert(dynamic, 11u32);
@@ -1720,6 +1729,29 @@ mod tests {
     }
 
     #[test]
+    fn enum_from_reflect_does_not_panic() {
+        #[derive(Reflect, PartialEq, Eq, Debug)]
+        enum A {
+            Hot,
+            Cold,
+        }
+
+        #[derive(Reflect, PartialEq, Eq, Debug)]
+        enum B {
+            Hot,
+            Cold,
+            Warm,
+        }
+
+        // There's no difference between the reflected data of these enum variants - they are named
+        // the same, so we are able to convert them.
+        assert_eq!(A::from_reflect(&B::Hot), Some(A::Hot));
+        assert_eq!(A::from_reflect(&B::Cold), Some(A::Cold));
+        // This variant doesn't exist in `A`, so it should not be converted.
+        assert_eq!(A::from_reflect(&B::Warm), None);
+    }
+
+    #[test]
     fn reflect_partial_cmp_array_length_difference() {
         use core::cmp::Ordering;
 
@@ -2116,7 +2148,7 @@ mod tests {
         list.push(3isize);
         list.push(4isize);
         list.push(5isize);
-        foo_patch.insert("c", list.to_dynamic_list());
+        foo_patch.insert("c", list.to_dynamic_list().unwrap());
 
         let mut map = DynamicMap::default();
         map.insert(2usize, 3i8);
@@ -2125,7 +2157,7 @@ mod tests {
 
         let mut bar_patch = DynamicStruct::default();
         bar_patch.insert("x", 2u32);
-        foo_patch.insert("e", bar_patch.to_dynamic_struct());
+        foo_patch.insert("e", bar_patch.to_dynamic_struct().unwrap());
 
         let mut tuple = DynamicTuple::default();
         tuple.insert(2i32);
@@ -2451,22 +2483,22 @@ mod tests {
     #[test]
     fn not_dynamic_names() {
         let list = Vec::<usize>::new();
-        let dyn_list = list.to_dynamic_list();
+        let dyn_list = list.to_dynamic_list().unwrap();
         assert_ne!(dyn_list.reflect_type_path(), Vec::<usize>::type_path());
 
         let array = [b'0'; 4];
-        let dyn_array = array.to_dynamic_array();
+        let dyn_array = array.to_dynamic_array().unwrap();
         assert_ne!(dyn_array.reflect_type_path(), <[u8; 4]>::type_path());
 
         let map = HashMap::<usize, String>::default();
-        let dyn_map = map.to_dynamic_map();
+        let dyn_map = map.to_dynamic_map().unwrap();
         assert_ne!(
             dyn_map.reflect_type_path(),
             HashMap::<usize, String>::type_path()
         );
 
         let tuple = (0usize, "1".to_string(), 2.0f32);
-        let mut dyn_tuple = tuple.to_dynamic_tuple();
+        let mut dyn_tuple = tuple.to_dynamic_tuple().unwrap();
         dyn_tuple.insert::<usize>(3);
         assert_ne!(
             dyn_tuple.reflect_type_path(),
@@ -2478,13 +2510,13 @@ mod tests {
             a: usize,
         }
         let struct_ = TestStruct { a: 0 };
-        let dyn_struct = struct_.to_dynamic_struct();
+        let dyn_struct = struct_.to_dynamic_struct().unwrap();
         assert_ne!(dyn_struct.reflect_type_path(), TestStruct::type_path());
 
         #[derive(Reflect)]
         struct TestTupleStruct(usize);
         let tuple_struct = TestTupleStruct(0);
-        let dyn_tuple_struct = tuple_struct.to_dynamic_tuple_struct();
+        let dyn_tuple_struct = tuple_struct.to_dynamic_tuple_struct().unwrap();
         assert_ne!(
             dyn_tuple_struct.reflect_type_path(),
             TestTupleStruct::type_path()
@@ -2894,7 +2926,7 @@ mod tests {
     #[test]
     fn should_permit_valid_represented_type_for_dynamic() {
         let type_info = <[i32; 2] as Typed>::type_info();
-        let mut dynamic_array = [123; 2].to_dynamic_array();
+        let mut dynamic_array = [123; 2].to_dynamic_array().unwrap();
         dynamic_array.set_represented_type(Some(type_info));
     }
 
@@ -2902,7 +2934,7 @@ mod tests {
     #[should_panic(expected = "expected TypeInfo::Array but received")]
     fn should_prohibit_invalid_represented_type_for_dynamic() {
         let type_info = <(i32, i32) as Typed>::type_info();
-        let mut dynamic_array = [123; 2].to_dynamic_array();
+        let mut dynamic_array = [123; 2].to_dynamic_array().unwrap();
         dynamic_array.set_represented_type(Some(type_info));
     }
 
@@ -3455,7 +3487,8 @@ bevy_reflect::tests::Test {
             map,
             value: 12,
         }
-        .to_dynamic_struct();
+        .to_dynamic_struct()
+        .unwrap();
 
         // test unknown DynamicStruct
         let mut test_unknown_struct = DynamicStruct::default();
@@ -3592,6 +3625,52 @@ bevy_reflect::tests::Test {
         assert_eq!("Hello", data.0.value);
         data.apply(&patch);
         assert_eq!("Goodbye", data.0.value);
+    }
+
+    #[test]
+    fn from_reflect_uses_remote_conversion() {
+        #[derive(Reflect)]
+        struct BadWrapper(u8);
+
+        impl ReflectRemote for BadWrapper {
+            type Remote = bool;
+
+            fn as_remote(&self) -> &Self::Remote {
+                panic!("not used by this test")
+            }
+
+            fn as_remote_mut(&mut self) -> &mut Self::Remote {
+                panic!("not used by this test")
+            }
+
+            fn into_remote(self) -> Self::Remote {
+                false
+            }
+
+            fn as_wrapper(_: &Self::Remote) -> &Self {
+                panic!("not used by this test")
+            }
+
+            fn as_wrapper_mut(_: &mut Self::Remote) -> &mut Self {
+                panic!("not used by this test")
+            }
+
+            fn into_wrapper(_: Self::Remote) -> Self {
+                panic!("not used by this test")
+            }
+        }
+
+        #[derive(Reflect)]
+        struct Container {
+            #[reflect(remote = BadWrapper)]
+            value: bool,
+        }
+
+        let mut reflected = DynamicStruct::default();
+        reflected.insert("value", BadWrapper(2));
+
+        let container = Container::from_reflect(&reflected).unwrap();
+        assert!(!container.value);
     }
 
     #[test]
@@ -3735,7 +3814,8 @@ bevy_reflect::tests::Test {
             Struct { value: String },
         }
 
-        let mut patch = DynamicEnum::from(MyType(external_crate::TheirType::Tuple(123)));
+        let mut patch =
+            DynamicEnum::try_from(MyType(external_crate::TheirType::Tuple(123))).unwrap();
 
         let mut data = MyType(external_crate::TheirType::Unit);
 
@@ -3743,9 +3823,10 @@ bevy_reflect::tests::Test {
         data.apply(&patch);
         assert_eq!(external_crate::TheirType::Tuple(123), data.0);
 
-        patch = DynamicEnum::from(MyType(external_crate::TheirType::Struct {
+        patch = DynamicEnum::try_from(MyType(external_crate::TheirType::Struct {
             value: "Hello world!".to_string(),
-        }));
+        }))
+        .unwrap();
 
         data.apply(&patch);
         assert_eq!(
@@ -3765,9 +3846,10 @@ bevy_reflect::tests::Test {
             },
         }
 
-        let patch = DynamicEnum::from(ContainerEnum::Bar {
+        let patch = DynamicEnum::try_from(ContainerEnum::Bar {
             their_type: external_crate::TheirType::Tuple(123),
-        });
+        })
+        .unwrap();
 
         let mut data = ContainerEnum::Foo;
 
@@ -4016,6 +4098,43 @@ bevy_reflect::tests::Test {
         assert_eq!(point, Point(external_crate::Vector2([1, 2])));
     }
 
+    #[test]
+    fn should_register_fully_qualified_type_data() {
+        mod foo {
+            pub mod bar {
+                use crate::CreateTypeData;
+
+                #[derive(Clone)]
+                pub struct ReflectBaz;
+
+                impl<T> CreateTypeData<T> for ReflectBaz {
+                    fn create_type_data(_: ()) -> Self {
+                        Self
+                    }
+                }
+            }
+        }
+
+        #[derive(Reflect)]
+        #[reflect(foo::bar::Baz)]
+        struct AutoPrefix;
+
+        #[derive(Reflect)]
+        #[reflect(foo::bar::ReflectBaz)]
+        struct ManualPrefix;
+
+        let mut registry = TypeRegistry::empty();
+        registry.register::<AutoPrefix>();
+        registry.register::<ManualPrefix>();
+
+        assert!(registry
+            .get_type_data::<foo::bar::ReflectBaz>(TypeId::of::<AutoPrefix>())
+            .is_some());
+        assert!(registry
+            .get_type_data::<foo::bar::ReflectBaz>(TypeId::of::<ManualPrefix>())
+            .is_some());
+    }
+
     #[cfg(feature = "auto_register")]
     mod auto_register_reflect {
         use super::*;
@@ -4094,8 +4213,8 @@ bevy_reflect::tests::Test {
             #[derive(Clone)]
             struct ReflectA;
 
-            impl<T> FromType<T> for ReflectA {
-                fn from_type() -> Self {
+            impl<T> CreateTypeData<T> for ReflectA {
+                fn create_type_data(_input: ()) -> Self {
                     ReflectA
                 }
 
